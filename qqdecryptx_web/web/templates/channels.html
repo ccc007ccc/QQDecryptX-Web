@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+
+{% block title %}频道{% endblock %}
+{% block topbar_title %}频道（chatType=16）{% endblock %}
+{% block topbar_actions %}
+  <a class="btn" href="/">返回列表</a>
+  <span class="brand-pill">只读</span>
+{% endblock %}
+
+{% block content %}
+  {% set channels = channels if channels is defined and channels else [] %}
+
+  <div class="card">
+    <div class="card-title">频道会话（只读调试页）</div>
+    <div class="muted" style="line-height:1.7;">
+      这里只列出 <code>recent_contact_v3_table</code> 中 <code>chatType=16</code> 的会话，
+      用于定位与采样。频道消息详情暂未适配（点击条目会进入占位页/源数据）。
+    </div>
+    <div class="card-actions">
+      <form class="msg-search" method="get" action="/channels">
+        <input name="q" type="search" placeholder="过滤频道（本页）" value="{{ q|default('')|e }}" autocomplete="off" />
+        <button class="btn" type="submit">过滤</button>
+      </form>
+      <a class="btn" href="/sql">SQL</a>
+      <a class="btn" href="/diagnostics">诊断</a>
+    </div>
+    <div class="muted" style="margin-top:10px;font-size:12px;">
+      当前展示：{{ channels|length }} 条（limit=120）。
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">列表</div>
+
+    {% if channels %}
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th style="width:44%;">会话</th>
+            <th>预览</th>
+            <th class="right" style="width:90px;">时间</th>
+            <th class="right" style="width:120px;">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for c in channels %}
+            {% set rid = c.rowid %}
+            <tr>
+              <td>
+                <a class="link" href="/raw/session/{{ rid }}" target="_blank" rel="noopener">{{ (c.title|default('未命名频道'))|e }}</a>
+                <span class="pill" style="height:18px;padding:0 6px;font-size:11px;margin-left:6px;">仅源数据</span>
+                <div class="muted" style="margin-top:4px;font-size:12px;word-break:break-word;">
+                  rowid=<code>{{ rid }}</code>
+                  · peer=<code>{{ (c.peer|default(''))|e }}</code>
+                </div>
+              </td>
+              <td>
+                <div style="max-width:640px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                  {{ (c.preview|default(''))|e }}
+                </div>
+              </td>
+              <td class="right"><code>{{ (c.time|default(''))|e }}</code></td>
+              <td class="right">
+                <a class="link" href="/session/{{ rid }}">占位页</a>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <div class="muted" style="line-height:1.7;">
+        未发现 <code>chatType=16</code> 的会话条目（或当前 recent 采样范围内没有命中）。
+      </div>
+    {% endif %}
+  </div>
+{% endblock %}

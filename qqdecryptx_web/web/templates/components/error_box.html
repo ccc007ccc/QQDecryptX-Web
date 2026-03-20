@@ -1,0 +1,14 @@
+{# Error component: expects `title` and `details` #}
+{% set title = title|default('发生错误') %}
+{% set details = details|default('') %}
+{% set pre_id = pre_id|default('error-details') %}
+
+<div class="error-box">
+  <h2 class="error-title">{{ title|e }}</h2>
+  <div class="error-actions">
+    <button class="btn primary" type="button" data-copy-from="{{ pre_id }}">复制错误</button>
+    <button class="btn" type="button" onclick="history.back()">返回</button>
+  </div>
+  <pre id="{{ pre_id }}" class="error-pre">{{ details|e }}</pre>
+</div>
+

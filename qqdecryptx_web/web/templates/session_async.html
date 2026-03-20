@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+
+{% block title %}会话 {{ session.rowid if session is defined else '' }}{% endblock %}
+{% block topbar_title %}
+  {{ (session.title if session is defined else '会话详情')|e }}
+{% endblock %}
+{% block topbar_actions %}
+  <a class="btn" href="/">返回列表</a>
+  <span class="brand-pill">只读</span>
+{% endblock %}
+
+{% block content %}
+  {% set session = session if session is defined and session else None %}
+  {% set active_rowid = (session.rowid if session else '') %}
+
+  <div class="card session-toolbar" data-session-page data-recent-rowid="{{ active_rowid }}" data-mode="{{ mode|default('fast')|e }}">
+    <div class="session-toolbar-head">
+      <div>
+        <div class="session-toolbar-title">
+          {{ (session.title if session else '会话')|e }}
+        </div>
+        <div class="session-toolbar-sub muted">
+          rowid={{ session.rowid if session else '' }}
+          · peer={{ session.peer if session else '' }}
+          · chatType={{ session.chat_type if session else '' }}
+          {% if session and session.conv_key %}· convKey={{ session.conv_key }}{% endif %}
+          {% if session and session.conv_uin %}· convUin={{ session.conv_uin }}{% endif %}
+          {% if session and session.conv_id %}· convId={{ session.conv_id }}{% endif %}
+        </div>
+        <div class="session-toolbar-sub">
+          来源表：<code id="source-table">(加载中…)</code>
+        </div>
+      </div>
+
+      <div class="session-toolbar-actions">
+        <form class="msg-search" method="get">
+          <input id="message-search" name="q" type="search" placeholder="搜索消息（本页过滤）" value="{{ q|default('')|e }}" autocomplete="off" />
+          <input type="hidden" name="after_seq" value="0" />
+          <input type="hidden" name="after_rowid" value="0" />
+          <button class="btn" type="submit">过滤</button>
+        </form>
+
+        <button
+          class="btn"
+          type="button"
+          data-deep-search
+          {% if not (q is defined and q) %}disabled{% endif %}
+          title="深度搜索会触发后端分页扫描（有上限），用于定位更旧的命中消息"
+        >
+          深度搜索
+        </button>
+
+        <button
+          class="btn primary"
+          type="button"
+          data-load-more
+          data-next-after-seq="0"
+          data-next-after-rowid="0"
+          disabled
+        >
+          加载更多
+        </button>
+      </div>
+    </div>
+
+    <div class="session-toolbar-details">
+      <details class="details" id="session-raw-details">
+        <summary class="btn">会话源数据</summary>
+        <div class="details-body">
+          <div class="details-actions">
+            <button class="btn primary" type="button" data-copy-from="session-raw">复制</button>
+            {% if session and session.rowid and (session.rowid|string|int) > 0 %}
+              <a class="btn" href="/raw/session/{{ session.rowid|string|int }}" target="_blank" rel="noopener">打开 JSON</a>
+            {% endif %}
+          </div>
+          <pre id="session-raw" class="mono-pre">{{ (session|default({}))|tojson(indent=2) }}</pre>
+        </div>
+      </details>
+
+      <details class="details" id="source-details">
+        <summary class="btn">消息来源</summary>
+        <div class="details-body">
+          <div class="details-actions">
+            <button class="btn primary" type="button" data-copy-from="source-raw">复制</button>
+          </div>
+          <pre id="source-raw" class="mono-pre">(等待消息加载…)</pre>
+        </div>
+      </details>
+    </div>
+
+    <div class="muted session-toolbar-foot" id="session-foot">
+      当前分页 after_seq={{ after_seq|default(0) }} · after_rowid={{ after_rowid|default(0) }} · next_after_seq=<span id="next-after-seq">0</span> · next_after_rowid=<span id="next-after-rowid">0</span>
+      {% if deep is defined and deep %}
+        · <span class="pill ok">DEEP</span>
+      {% endif %}
+      {% if end_reached %}· 已到底{% endif %}
+    </div>
+  </div>
+
+  <div class="chat" id="chat">
+    <div class="msg-row system" id="chat-loading">
+      <div class="bubble system">
+        <div class="content-text">加载中…</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="composer" title="占位：后端接入后可加“复制/导出/查看源数据”等操作">
+    <input type="text" placeholder="输入框占位（只读查看工具，不会写入数据库）" disabled />
+    <button class="btn" type="button" disabled>发送</button>
+  </div>
+{% endblock %}

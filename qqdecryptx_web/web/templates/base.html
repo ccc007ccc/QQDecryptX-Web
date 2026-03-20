@@ -1,0 +1,51 @@
+{# Jinja2 base layout (FastAPI/Starlette compatible) #}
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{% block title %}QQDecryptX Web{% endblock %}</title>
+    {% if request is defined %}
+      <link rel="stylesheet" href="{{ request.url_for('static', path='app.css') }}?v={{ static_ver|default('0') }}" />
+    {% else %}
+      <link rel="stylesheet" href="/static/app.css?v={{ static_ver|default('0') }}" />
+    {% endif %}
+  </head>
+  <body data-active-session-rowid="{{ active_rowid|default('') }}" data-media-preview="{{ 1 if media_preview_enabled else 0 }}">
+    <div class="app">
+      <aside class="sidebar">
+        {% include "components/sidebar.html" %}
+      </aside>
+
+      <main class="main">
+        <div class="topbar">
+          <div class="topbar-title">{% block topbar_title %}QQDecryptX Web{% endblock %}</div>
+          <div class="topbar-actions">
+            {% block topbar_actions %}
+              {% if status is defined and status %}
+                <span class="pill {% if status.ready %}ok{% else %}bad{% endif %}">
+                  {{ (status.backend if status.ready else 'NOT READY')|default('')|e }}
+                </span>
+              {% endif %}
+              <span class="brand-pill">只读</span>
+            {% endblock %}
+          </div>
+        </div>
+
+        <div class="content">
+          {% block content %}{% endblock %}
+        </div>
+      </main>
+    </div>
+
+    <div data-copy-toast style="position:fixed;left:50%;bottom:24px;transform:translateX(-50%);padding:10px 14px;border-radius:999px;background:rgba(20,20,20,0.78);color:#fff;font-size:13px;opacity:0;transition:opacity 140ms ease;pointer-events:none;">
+      已复制
+    </div>
+
+    {% if request is defined %}
+      <script src="{{ request.url_for('static', path='app.js') }}?v={{ static_ver|default('0') }}"></script>
+    {% else %}
+      <script src="/static/app.js?v={{ static_ver|default('0') }}"></script>
+    {% endif %}
+  </body>
+</html>

@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+
+{% block title %}搜索{% endblock %}
+{% block topbar_title %}搜索{% endblock %}
+
+{% block content %}
+  <div class="card">
+    <div class="card-title">全局搜索（私聊优先）</div>
+    <div class="muted" style="line-height:1.7;">
+      说明：左侧会话列表只来自 <code>recent_contact_v3_table</code>（近期会话），因此历史私聊可能不在列表里。
+      这里提供两条路径：
+      <br />
+      1) 先按“联系人/备注/UID”定位对象，再用 <code>convKey</code> 打开虚拟会话；
+      <br />
+      2) 直接在 <code>buddy_msg_fts.db</code> 搜索私聊消息文本（更完整，避免 1024 字节截断）。
+    </div>
+
+    <form method="get" style="margin-top:12px;display:flex;gap:10px;align-items:center;">
+      <input
+        name="q"
+        type="search"
+        placeholder="输入昵称/备注/UID/消息关键字"
+        value="{{ q|default('')|e }}"
+        autocomplete="off"
+        style="flex:1;min-width:0;"
+      />
+      <button class="btn primary" type="submit">搜索</button>
+    </form>
+  </div>
+
+  {% if q %}
+    <div class="card">
+      <div class="card-title">联系人匹配（{{ contacts|length }}）</div>
+      {% if contacts %}
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          {% for c in contacts %}
+            <div class="card" style="margin:0;">
+              <div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start;">
+                <div style="min-width:0;">
+                  <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                    {{ c.display|default('')|e }}
+                  </div>
+                  <div class="muted" style="margin-top:4px;">
+                    uid=<code>{{ c.uid|default('')|e }}</code>
+                    {% if c.uin %} · uin=<code>{{ c.uin }}</code>{% endif %}
+                    {% if c.conv_key %} · convKey=<code>{{ c.conv_key }}</code>{% endif %}
+                  </div>
+                </div>
+
+                <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
+                  {% if c.conv_key %}
+                    <a class="btn" href="/conv/c2c/{{ c.conv_key }}">打开私聊</a>
+                  {% endif %}
+                  <button class="btn" type="button" data-copy-text="{{ (c|tojson)|e }}">复制</button>
+                </div>
+              </div>
+            </div>
+          {% endfor %}
+        </div>
+      {% else %}
+        <div class="muted">未命中联系人。</div>
+      {% endif %}
+    </div>
+
+    <div class="card">
+      <div class="card-title">私聊消息匹配（{{ (buddy_msgs.rows|length) if buddy_msgs is defined and buddy_msgs and buddy_msgs.rows is defined else 0 }}）</div>
+      {% if buddy_msgs is defined and buddy_msgs and buddy_msgs.rows %}
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          {% for r in buddy_msgs.rows %}
+            <div class="card" style="margin:0;">
+              <div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start;">
+                <div style="min-width:0;">
+                  <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                    {{ r.peer_name|default('未知')|e }}
+                    <span class="muted">（{{ r.sender_name|default('未知')|e }}）</span>
+                  </div>
+                  <div class="muted" style="margin-top:4px;">
+                    time=<code>{{ r.time|default('')|e }}</code>
+                    · convKey=<code>{{ r.conv_key }}</code>
+                    · rowid=<code>{{ r.rowid }}</code>
+                  </div>
+                  <div style="margin-top:8px;white-space:pre-wrap;word-break:break-word;">
+                    {{ r.content|default('')|e }}
+                  </div>
+                </div>
+
+                <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
+                  {% if r.conv_key %}
+                    <a class="btn" href="/conv/c2c/{{ r.conv_key }}">打开私聊</a>
+                  {% endif %}
+                  <button class="btn" type="button" data-copy-text="{{ (r|tojson)|e }}">复制</button>
+                </div>
+              </div>
+            </div>
+          {% endfor %}
+        </div>
+      {% else %}
+        <div class="muted">未命中私聊消息。</div>
+      {% endif %}
+
+      <details class="details" style="margin-top:12px;">
+        <summary class="btn">调试输出</summary>
+        <div class="details-body">
+          <div class="details-actions">
+            <button class="btn primary" type="button" data-copy-from="search-raw">复制</button>
+          </div>
+          <pre id="search-raw" class="mono-pre">{{ (buddy_msgs|default({}))|tojson(indent=2) }}</pre>
+        </div>
+      </details>
+    </div>
+  {% endif %}
+{% endblock %}

@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+
+{% block title %}QQDecryptX Web{% endblock %}
+{% block topbar_title %}会话列表{% endblock %}
+
+{% block content %}
+  {% if error is defined and error %}
+    {% set title = '数据库未就绪 / 打开失败' %}
+    {% set pre_id = 'index-error' %}
+    {% set details = (error ~ '\n\n' ~ (note|default('')) ~ '\n\n--- status ---\n' ~ (status_dict|default({})|tojson(indent=2))) %}
+    {% include "components/error_box.html" %}
+  {% else %}
+    <div class="welcome">
+      <h1>Web 调试界面已就绪</h1>
+      <p>
+        左侧是会话列表，点击即可进入消息页；消息页支持源数据折叠、复制与本页过滤搜索。
+      </p>
+      <div class="hint">
+        提示：本工具默认只读（避免影响 QQ 的 WAL/锁）。建议在 root shell 下启动服务。
+      </div>
+    </div>
+
+    {% if status is defined and status %}
+      <div class="card">
+        <div class="card-title">当前状态</div>
+        <div class="kv-grid">
+          <div class="kv-item">
+            <div class="kv-k">ready</div>
+            <div class="kv-v">
+              <span class="pill {% if status.ready %}ok{% else %}bad{% endif %}">
+                {{ 'READY' if status.ready else 'NOT READY' }}
+              </span>
+            </div>
+          </div>
+          <div class="kv-item"><div class="kv-k">backend</div><div class="kv-v"><code>{{ status.backend|default('')|e }}</code></div></div>
+          <div class="kv-item kv-span-2"><div class="kv-k">db_path</div><div class="kv-v"><code>{{ status.db_path|default('')|e }}</code></div></div>
+        </div>
+      </div>
+    {% endif %}
+  {% endif %}
+{% endblock %}

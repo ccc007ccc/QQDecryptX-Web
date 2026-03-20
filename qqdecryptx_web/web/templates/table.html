@@ -1,0 +1,107 @@
+{% extends "base.html" %}
+
+{% block title %}表 {{ table|default('') }}{% endblock %}
+{% block topbar_title %}表：{{ table|default('')|e }}{% endblock %}
+{% block topbar_actions %}
+  <a class="btn" href="/tables">返回</a>
+  <a class="btn" href="/sql">SQL</a>
+  <span class="brand-pill">只读</span>
+{% endblock %}
+
+{% block content %}
+  <div class="welcome">
+    <h1>Schema</h1>
+    <p>create_sql / columns / indexes（只读）。</p>
+
+    {% if info and info.create_sql %}
+      <div class="hint">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+          <div style="font-weight:650;">CREATE SQL</div>
+          <button class="btn primary" type="button" data-copy-from="create-sql">复制</button>
+        </div>
+        <pre id="create-sql" class="error-pre" style="max-height:240px;margin:10px 0 0;">{{ info.create_sql|e }}</pre>
+      </div>
+    {% endif %}
+
+    {% if info and info.columns %}
+      <div class="hint" style="margin-top:10px;">
+        <div style="font-weight:650;margin-bottom:8px;">列（{{ info.columns|length }}）</div>
+        <div style="overflow:auto;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>cid</th><th>name</th><th>type</th><th>notnull</th><th>dflt</th><th>pk</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for c in info.columns %}
+                <tr>
+                  <td>{{ c.cid }}</td>
+                  <td><code>{{ c.name|e }}</code></td>
+                  <td><code>{{ c.type|e }}</code></td>
+                  <td>{{ c.notnull }}</td>
+                  <td>{{ c.dflt_value }}</td>
+                  <td>{{ c.pk }}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    {% endif %}
+
+    {% if info and info.indexes %}
+      <div class="hint" style="margin-top:10px;">
+        <div style="font-weight:650;margin-bottom:8px;">索引（{{ info.indexes|length }}）</div>
+        {% for idx in info.indexes %}
+          <div style="margin:6px 0;">
+            <code>{{ idx.name|e }}</code>
+            <span style="color:rgba(20,20,20,0.58);font-size:12px;">{{ idx.raw|e }}</span>
+          </div>
+        {% endfor %}
+      </div>
+    {% endif %}
+  </div>
+
+  <div class="welcome" style="margin-top:12px;">
+    <h1>Rows（只读分页）</h1>
+    <p>按 rowid DESC keyset 分页；BLOB 列仅采样 length / hex(prefix)。</p>
+
+    <form class="hint" method="get" action="/table/{{ table|e }}" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+      <label style="font-size:13px;color:rgba(20,20,20,0.58);">limit</label>
+      <input name="limit" value="{{ limit|default(50) }}" style="height:34px;border-radius:10px;border:1px solid rgba(20,20,20,0.08);padding:0 10px;background:#fff;" />
+      {% if after and after > 0 %}
+        <input type="hidden" name="after" value="{{ after }}" />
+      {% endif %}
+      <button class="btn primary" type="submit">刷新</button>
+      {% if next_after_rowid and next_after_rowid > 0 %}
+        <a class="btn" href="/table/{{ table|e }}?after={{ next_after_rowid }}&limit={{ limit|default(50) }}">下一页</a>
+      {% endif %}
+    </form>
+
+    {% if rows %}
+      <div style="overflow:auto;margin-top:10px;">
+        <table class="data-table">
+          <thead>
+            <tr>
+              {% for k in rows[0].keys() %}
+                <th><code>{{ k|e }}</code></th>
+              {% endfor %}
+            </tr>
+          </thead>
+          <tbody>
+            {% for r in rows %}
+              <tr>
+                {% for k, v in r.items() %}
+                  <td style="max-width:320px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="{{ v|e }}">{{ v|e }}</td>
+                {% endfor %}
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="hint" style="margin-top:10px;">无数据</div>
+    {% endif %}
+  </div>
+{% endblock %}

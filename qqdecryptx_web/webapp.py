@@ -1,0 +1,902 @@
+from __future__ import annotations
+
+import json
+import re
+import anyio
+import mimetypes
+import os
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+from .core.service import NtqqDbService
+
+load_dotenv()
+
+BASE_DIR = Path(__file__).resolve().parent
+WEB_DIR = BASE_DIR / "web"
+TEMPLATES_DIR = WEB_DIR / "templates"
+STATIC_DIR = WEB_DIR / "static"
+
+app = FastAPI(title="QQDecryptX Web Debug UI")
+
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+
+def _calc_static_ver() -> str:
+    """给静态资源加版本号，避免浏览器缓存导致 JS/CSS 不更新。"""
+    try:
+        js = (STATIC_DIR / 'app.js').stat().st_mtime_ns
+        css = (STATIC_DIR / 'app.css').stat().st_mtime_ns
+        return f'{js:x}-{css:x}'
+    except Exception:
+        return str(int(time.time()))
+
+
+STATIC_VER = _calc_static_ver()
+templates.env.globals['static_ver'] = STATIC_VER
+
+MEDIA_PREVIEW_ENABLED = (os.getenv('QQDX_MEDIA_PREVIEW') or '').strip().lower() in {'1','true','yes','on'}
+templates.env.globals['media_preview_enabled'] = MEDIA_PREVIEW_ENABLED
+
+svc = NtqqDbService()
+
+# 限制 DB/RootService 相关的并发线程数量：避免多请求同时卡在同一条 sqlcipher CLI 上导致
+# “超时→abandon→线程堆积→看起来像卡死必须重启”。
+DB_LIMITER = anyio.CapacityLimiter(int(os.getenv("QQDX_DB_CONCURRENCY") or "1"))
+
+
+_MD5_HEX_RE = re.compile(r"^[0-9a-f]{32}$")
+
+_CONV_TOKEN_RE = re.compile(r"^conv:(c2c|group):(\d+)$")
+
+
+
+# ---------------------------
+# Media proxy (read-only)
+# ---------------------------
+
+_ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
+_ALLOWED_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".3gp", ".webm"}
+_ALLOWED_AUDIO_EXTS = {".amr", ".silk", ".opus", ".ogg", ".mp3", ".m4a", ".aac", ".wav", ".flac"}
+_AUDIO_MIME_BY_EXT = {
+    ".amr": "audio/amr",
+    ".silk": "audio/silk",
+    ".opus": "audio/opus",
+    ".ogg": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+}
+_IMAGE_MIME_BY_EXT = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+}
+
+_DEFAULT_MEDIA_ROOTS = [
+    "/data/user/0/com.tencent.mobileqq",
+    "/data/user_de/0/com.tencent.mobileqq",
+    "/data/data/com.tencent.mobileqq",
+    "/storage/emulated/0/Android/data/com.tencent.mobileqq",
+    "/sdcard/Android/data/com.tencent.mobileqq",
+    "/storage/emulated/0/tencent",
+    "/sdcard/tencent",
+]
+
+
+def _iter_media_roots() -> list[Path]:
+    """
+    允许访问的媒体根目录：
+    - 默认仅允许 QQ 相关目录
+    - 允许通过 env `QQDX_MEDIA_ROOTS` 覆盖（冒号分隔）
+    """
+    raw = (os.getenv("QQDX_MEDIA_ROOTS") or "").strip()
+    roots = [p.strip() for p in raw.split(":") if p.strip()] if raw else list(_DEFAULT_MEDIA_ROOTS)
+    out: list[Path] = []
+    for r in roots:
+        if not r.startswith("/"):
+            continue
+        out.append(Path(r))
+    return out
+
+
+def _is_under_root(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except Exception:
+        return False
+
+
+def _validate_media_path(path_str: str) -> Path:
+    if not path_str or "\x00" in path_str:
+        raise HTTPException(status_code=400, detail="path 为空或包含非法字符")
+
+    p = Path(path_str)
+    if not p.is_absolute():
+        raise HTTPException(status_code=400, detail="仅允许绝对路径")
+
+    try:
+        resolved = p.resolve(strict=True)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="文件不存在")
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"非法路径：{type(e).__name__}: {e}")
+
+    if not resolved.is_file():
+        raise HTTPException(status_code=400, detail="目标不是文件")
+
+    roots = [_r.resolve(strict=False) for _r in _iter_media_roots()]
+    ok = any(_is_under_root(resolved, root) for root in roots)
+    if not ok:
+        raise HTTPException(status_code=403, detail="path 不在允许的根目录内")
+
+    return resolved
+
+
+def _parse_range_header(range_header: str, *, file_size: int) -> tuple[int, int] | None:
+    """解析 HTTP Range（仅支持单段 bytes=）。"""
+    if not range_header:
+        return None
+    h = range_header.strip()
+    if not h.lower().startswith('bytes='):
+        return None
+    spec = h[6:].split(',', 1)[0].strip()
+    if '-' not in spec:
+        return None
+    start_s, end_s = spec.split('-', 1)
+    try:
+        if start_s == '':
+            # suffix: bytes=-500
+            suffix = int(end_s)
+            if suffix <= 0:
+                return None
+            start = max(0, file_size - suffix)
+            end = file_size - 1
+            return start, end
+
+        start = int(start_s)
+        if start < 0:
+            return None
+        end = (int(end_s) if end_s else (file_size - 1))
+        if end < start:
+            return None
+        end = min(end, file_size - 1)
+        if start >= file_size:
+            return None
+        return start, end
+    except Exception:
+        return None
+
+
+def _iter_file_range(p: Path, *, start: int, end: int, chunk_size: int = 1024 * 1024):
+    with p.open('rb') as f:
+        f.seek(start)
+        remaining = end - start + 1
+        while remaining > 0:
+            chunk = f.read(min(int(chunk_size), remaining))
+            if not chunk:
+                break
+            yield chunk
+            remaining -= len(chunk)
+
+
+def _detect_media_type_by_magic(p: Path) -> str | None:
+    """对无扩展名/不可信扩展名的文件做轻量魔数识别。"""
+
+    try:
+        with p.open('rb') as f:
+            head = f.read(64)
+    except Exception:
+        return None
+
+    # JPEG
+    if len(head) >= 3 and head[:3] == b"\xFF\xD8\xFF":
+        return 'image/jpeg'
+
+    # PNG
+    if len(head) >= 8 and head[:8] == b"\x89PNG\r\n\x1a\n":
+        return 'image/png'
+
+    # GIF
+    if len(head) >= 6 and (head[:6] == b'GIF87a' or head[:6] == b'GIF89a'):
+        return 'image/gif'
+
+    # WEBP
+    if len(head) >= 12 and head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+        return 'image/webp'
+
+    # MP4/MOV/3GP 等通常包含 ftyp box
+    if len(head) >= 12 and head[4:8] == b'ftyp':
+        return 'video/mp4'
+
+    # AMR
+    if head.startswith(b"#!AMR"):
+        return 'audio/amr'
+
+    # SILK
+    if head.startswith(b"#!SILK"):
+        return 'audio/silk'
+
+    # OGG/OPUS
+    if len(head) >= 4 and head[:4] == b'OggS':
+        return 'audio/ogg'
+
+    # WAV
+    if len(head) >= 12 and head[:4] == b'RIFF' and head[8:12] == b'WAVE':
+        return 'audio/wav'
+
+    # FLAC
+    if len(head) >= 4 and head[:4] == b'fLaC':
+        return 'audio/flac'
+
+    # MP3 (ID3 or frame sync)
+    if len(head) >= 3 and head[:3] == b'ID3':
+        return 'audio/mpeg'
+    if len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
+        return 'audio/mpeg'
+
+    return None
+
+@app.on_event("shutdown")
+def _on_shutdown() -> None:
+    svc.close()
+
+
+def _render_error(
+    request: Request,
+    *,
+    title: str,
+    details: str,
+    sessions: list[dict] | None = None,
+    active_rowid: int | None = None,
+) -> HTMLResponse:
+    return templates.TemplateResponse(
+        "error.html",
+        {
+            "request": request,
+            "title": title,
+            "details": details,
+            "pre_id": "error-details",
+            "sessions": sessions or [],
+            "active_rowid": active_rowid,
+            "status": svc.status(),
+            "status_dict": asdict(svc.status()),
+        },
+    )
+
+
+def _safe_json(obj) -> str:  # noqa: ANN001
+    try:
+        return json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True)
+    except Exception:
+        return str(obj)
+
+
+def _to_int(value: str | None, default: int = 0) -> int:
+    try:
+        return int(value) if value is not None else default
+    except Exception:
+        return default
+
+
+@app.get("/", response_class=HTMLResponse)
+def index(request: Request) -> HTMLResponse:
+    q = (request.query_params.get("q") or "").strip() or None
+    sessions: list[dict] = []
+    error: str | None = None
+    note: str | None = None
+
+    try:
+        svc.ensure_ready()
+        sessions = svc.list_sessions(limit=120, query=q)
+    except Exception as e:
+        error = f"{type(e).__name__}: {e}"
+        note = (
+            "数据库未就绪：请按 README 安装 SQLCipher backend，并用 root 权限启动 Web 服务。"
+            "也可以通过环境变量显式指定 QQDX_DB_PATH / QQDX_BEACON_DB_PATH。"
+        )
+
+    return templates.TemplateResponse(
+        "index.html",
+        {
+            "request": request,
+            "sessions": sessions,
+            "active_rowid": None,
+            "error": error,
+            "note": note,
+            "q": q or "",
+            "status": svc.status(),
+            "status_dict": asdict(svc.status()),
+        },
+    )
+
+
+@app.get("/channels", response_class=HTMLResponse)
+def channels(request: Request) -> HTMLResponse:
+    """
+    频道会话页（chatType=16）：
+    - 只读/调试定位：仅列 recent_contact_v3_table 的会话条目
+    - 暂不支持消息详情（点击条目会进入占位页/源数据）
+    """
+
+    q_raw = (request.query_params.get("q") or "").strip()
+
+    try:
+        svc.ensure_ready()
+        sessions = svc.list_sessions(limit=120, query=None)
+        channels_items = svc.list_channels(limit=120, query=q_raw or None)
+    except Exception as e:
+        sessions = []
+        try:
+            sessions = svc.list_sessions(limit=60, query=None)
+        except Exception:
+            sessions = []
+        return _render_error(
+            request,
+            title="加载失败",
+            details=_safe_json({"error": f"{type(e).__name__}: {e}", "path": "/channels"}),
+            sessions=sessions,
+            active_rowid=None,
+        )
+
+    return templates.TemplateResponse(
+        "channels.html",
+        {
+            "request": request,
+            "sessions": sessions,
+            "active_rowid": None,
+            "channels": channels_items,
+            "q": q_raw,
+            "status": svc.status(),
+            "status_dict": asdict(svc.status()),
+        },
+    )
+
+
+@app.get("/conv/{kind}/{conv_key}", response_class=HTMLResponse)
+def conv_view(request: Request, kind: str, conv_key: int) -> HTMLResponse:
+    """通过 convKey 打开“虚拟会话”。
+
+    说明：
+    - 该路径不依赖 recent_contact_v3_table
+    - 主要用于定位“私聊不在会话列表/搜索不到”的样本
+    """
+
+    k = (kind or "").strip().lower()
+    if k not in {"c2c", "group"}:
+        raise HTTPException(status_code=404, detail=f"未知 conv kind: {kind}")
+
+    after_rowid = _to_int(request.query_params.get("after_rowid"), 0)
+    after_seq = _to_int(request.query_params.get("after_seq"), 0)
+    if after_rowid <= 0 and after_seq <= 0:
+        after_rowid = _to_int(request.query_params.get("after"), 0)
+
+    q = (request.query_params.get("q") or "").strip() or None
+    deep = _to_int(request.query_params.get("deep"), 0) == 1
+    mode = (request.query_params.get("mode") or "fast").strip() or "fast"
+
+    try:
+        svc.ensure_ready()
+        sessions = svc.list_sessions(limit=120, query=None)
+        session_item = svc.build_virtual_session(kind=k, conv_key=int(conv_key))
+    except Exception as e:
+        sessions = []
+        try:
+            sessions = svc.list_sessions(limit=120, query=None)
+        except Exception:
+            sessions = []
+        return _render_error(
+            request,
+            title="加载失败",
+            details=_safe_json({"error": f"{type(e).__name__}: {e}", "kind": k, "conv_key": conv_key}),
+            sessions=sessions,
+            active_rowid=None,
+        )
+
+    return templates.TemplateResponse(
+        "session_async.html",
+        {
+            "request": request,
+            "sessions": sessions,
+            "active_rowid": None,
+            "session": session_item,
+            "messages": [],
+            "source": None,
+            "next_after_rowid": 0,
+            "next_after_seq": 0,
+            "end_reached": False,
+            "q": q or "",
+            "deep": deep,
+            "mode": mode,
+            "after_rowid": after_rowid,
+            "after_seq": after_seq,
+            "search": None,
+            "status": svc.status(),
+            "status_dict": asdict(svc.status()),
+        },
+    )
+
+
+@app.get("/search", response_class=HTMLResponse)
+async def search_page(request: Request) -> HTMLResponse:
+    """全局搜索（用于定位 missing session / message）。"""
+
+    q = (request.query_params.get("q") or "").strip()
+
+    try:
+        with anyio.fail_after(8.0):
+            def work():
+                svc.ensure_ready()
+                sessions = svc.list_sessions(limit=120, query=None)
+                contacts = svc.search_contacts(query=q, limit=50) if q else []
+                msgs = svc.search_buddy_messages(query=q, limit=120) if q else {"query": "", "rows": [], "end_reached": True}
+                return sessions, contacts, msgs
+
+            sessions, contacts, msgs = await anyio.to_thread.run_sync(work, abandon_on_cancel=True, limiter=DB_LIMITER)
+
+        return templates.TemplateResponse(
+            "search.html",
+            {
+                "request": request,
+                "sessions": sessions,
+                "active_rowid": None,
+                "q": q,
+                "contacts": contacts,
+                "buddy_msgs": msgs,
+                "status": svc.status(),
+                "status_dict": asdict(svc.status()),
+            },
+        )
+    except TimeoutError:
+        return _render_error(
+            request,
+            title="搜索超时（>8s）",
+            details=_safe_json({"q": q, "note": "建议缩短关键词，或先在会话页做本页过滤。"}),
+            sessions=[],
+            active_rowid=None,
+        )
+    except Exception as e:
+        return _render_error(
+            request,
+            title="搜索失败",
+            details=_safe_json({"error": f"{type(e).__name__}: {e}", "q": q}),
+            sessions=[],
+            active_rowid=None,
+        )
+
+
+@app.get("/api/session/{recent_row_id}/messages", response_class=JSONResponse)
+async def api_session_messages(request: Request, recent_row_id: str) -> JSONResponse:
+    """会话消息分页 API（用于前端异步渲染）。
+
+    设计目标：
+    - /session 先秒开返回骨架页
+    - 消息页通过该 API 拉取，失败也要“快速失败”而不是让浏览器一直转圈
+    """
+
+    after_rowid = _to_int(request.query_params.get("after_rowid"), 0)
+    after_seq = _to_int(request.query_params.get("after_seq"), 0)
+    if after_rowid <= 0 and after_seq <= 0:
+        after_rowid = _to_int(request.query_params.get("after"), 0)
+
+    q = (request.query_params.get("q") or "").strip() or None
+    deep = _to_int(request.query_params.get("deep"), 0) == 1
+    mode = (request.query_params.get("mode") or "fast").strip() or "fast"
+
+    try:
+        # 备注：sqlcipher CLI 后端自带 sentinel 读取超时；这里的 fail_after 仅做兜底。
+        # 必须保证“快失败”，避免浏览器一直转圈。
+        with anyio.fail_after(6.0):
+            def work():
+                svc.ensure_ready()
+                token = (str(recent_row_id) or "").strip()
+                m = _CONV_TOKEN_RE.match(token)
+                if m:
+                    kind = m.group(1)
+                    conv_key = int(m.group(2))
+                    return svc.list_messages_virtual(
+                        kind=kind,
+                        conv_key=conv_key,
+                        limit=60,
+                        after_seq=after_seq,
+                        after_rowid=after_rowid,
+                        mode=mode,
+                    )
+
+                rid = int(token)
+                if deep and q:
+                    return svc.search_messages(
+                        recent_rowid=rid,
+                        query=q,
+                        limit=60,
+                        after_seq=after_seq,
+                        after_rowid=after_rowid,
+                        mode=mode,
+                    )
+                return svc.list_messages(
+                    recent_rowid=rid,
+                    limit=60,
+                    after_seq=after_seq,
+                    after_rowid=after_rowid,
+                    mode=mode,
+                )
+
+            page = await anyio.to_thread.run_sync(work, abandon_on_cancel=True, limiter=DB_LIMITER)
+
+        return JSONResponse(page)
+    except TimeoutError:
+        return JSONResponse(
+            {
+                "error": "TimeoutError: 会话消息加载超时（>6s）",
+                "recent_row_id": recent_row_id,
+                "after_seq": after_seq,
+                "after_rowid": after_rowid,
+                "q": q,
+                "deep": deep,
+                "mode": mode,
+                "status": asdict(svc.status()),
+            },
+            status_code=504,
+        )
+    except Exception as e:
+        return JSONResponse(
+            {
+                "error": f"{type(e).__name__}: {e}",
+                "recent_row_id": recent_row_id,
+                "after_seq": after_seq,
+                "after_rowid": after_rowid,
+                "q": q,
+                "deep": deep,
+                "mode": mode,
+                "status": asdict(svc.status()),
+            },
+            status_code=500,
+        )
+
+
+@app.get("/api/media/resolve", response_class=JSONResponse)
+async def api_media_resolve(request: Request) -> JSONResponse:
+    """按需解析本地媒体（md5 -> 本地 Cache_*）。
+
+    说明：
+    - NTQQ 的消息里常见的是 `<md5>.jpg`，但本地缓存文件名通常是 `Cache_*`，无法直接按文件名定位。
+    - 远程 download URL 往往缺失/过期 rkey，直接打开会返回 `invalid rkey`。
+    - 因此：媒体显示必须优先本地缓存命中；这里提供懒加载 + 后台有界扫描。
+    """
+
+    md5 = (request.query_params.get("md5") or "").strip().lower()
+    kind = (request.query_params.get("kind") or "").strip().lower() or None
+    force = _to_int(request.query_params.get("force"), 0) == 1
+    conv_key = _to_int(request.query_params.get("conv_key"), 0)
+    time_sec = _to_int(request.query_params.get("time_sec"), 0)
+    expected_size = _to_int(request.query_params.get("expected_size"), 0)
+    conv_key_v = int(conv_key) if conv_key > 0 else None
+    time_sec_v = int(time_sec) if time_sec > 0 else None
+    expected_size_v = int(expected_size) if expected_size > 0 else None
+    if not _MD5_HEX_RE.fullmatch(md5):
+        raise HTTPException(status_code=400, detail="md5 必须是 32 位 hex")
+
+    try:
+        # 解析本地媒体不依赖 DB，但保持服务 ready 便于后续诊断信息一致
+        svc.ensure_ready()
+        with anyio.fail_after(2.0):
+            def work():
+                return svc.resolve_media_by_md5(md5, kind=kind, force_scan=force, conv_key=conv_key_v, time_sec=time_sec_v, expected_size=expected_size_v)
+
+            out = await anyio.to_thread.run_sync(work, abandon_on_cancel=True, limiter=DB_LIMITER)
+        return JSONResponse(out)
+    except TimeoutError:
+        return JSONResponse({"status": "pending", "md5": md5, "error": "TimeoutError: resolve 超时"}, status_code=504)
+    except Exception as e:
+        return JSONResponse({"status": "error", "md5": md5, "error": f"{type(e).__name__}: {e}"}, status_code=500)
+
+
+@app.get("/session/{recent_row_id}", response_class=HTMLResponse)
+def session_view(request: Request, recent_row_id: int) -> HTMLResponse:
+    # 高性能 keyset paging：
+    # - 优先用 msgSeq(40003) + rowid 作为游标（匹配 (40027,40003) 索引）
+    # - 兼容旧参数 after（仅 rowid）
+    after_rowid = _to_int(request.query_params.get("after_rowid"), 0)
+    after_seq = _to_int(request.query_params.get("after_seq"), 0)
+    if after_rowid <= 0 and after_seq <= 0:
+        after_rowid = _to_int(request.query_params.get("after"), 0)
+    q = (request.query_params.get("q") or "").strip() or None
+    deep = _to_int(request.query_params.get("deep"), 0) == 1
+    mode = (request.query_params.get("mode") or "fast").strip() or "fast"
+
+    try:
+        svc.ensure_ready()
+        sessions = svc.list_sessions(limit=120, query=None)
+        row = svc.get_session_row(int(recent_row_id))
+        if int(row.chat_type or 0) == 16:
+            # 频道：暂不支持消息详情，避免误触大表/错误映射导致的“点开很慢才失败”
+            return _render_error(
+                request,
+                title="频道暂未适配消息详情（chatType=16）",
+                details=_safe_json(
+                    {
+                        "note": "该会话被标记为 chatType=16（频道/特殊会话）。当前仅支持会话列表与源数据采样，消息详情暂不开放。",
+                        "recent_row_id": recent_row_id,
+                        "hint": {
+                            "channels_page": "/channels",
+                            "raw_session_json": f"/raw/session/{int(recent_row_id)}",
+                            "sql_console": "/sql",
+                        },
+                        "session_row": asdict(row),
+                    },
+                ),
+                sessions=sessions,
+                active_rowid=recent_row_id,
+            )
+
+        # 只生成会话条目（骨架页秒开），消息由前端再调 /api 拉取
+        session_item = svc._session_to_sidebar_item(row)
+        # 骨架页必须秒开：不在这里做消息表探测/反查（否则会话点击会变慢甚至卡死）。
+    except Exception as e:
+        sessions = []
+        try:
+            sessions = svc.list_sessions(limit=120, query=None)
+        except Exception:
+            sessions = []
+        return _render_error(
+            request,
+            title="加载失败",
+            details=_safe_json(
+                {
+                    "error": f"{type(e).__name__}: {e}",
+                    "recent_row_id": recent_row_id,
+                    "after_seq": after_seq,
+                    "after_rowid": after_rowid,
+                    "q": q,
+                    "deep": deep,
+                    "mode": mode,
+                },
+            ),
+            sessions=sessions,
+            active_rowid=recent_row_id,
+        )
+
+    return templates.TemplateResponse(
+        "session_async.html",
+        {
+            "request": request,
+            "sessions": sessions,
+            "active_rowid": recent_row_id,
+            "session": session_item,
+            "messages": [],
+            "source": None,
+            "next_after_rowid": 0,
+            "next_after_seq": 0,
+            "end_reached": False,
+            "q": q or "",
+            "deep": deep,
+            "mode": mode,
+            "after_rowid": after_rowid,
+            "after_seq": after_seq,
+            "search": None,
+            "status": svc.status(),
+            "status_dict": asdict(svc.status()),
+        },
+    )
+
+
+@app.get("/diagnostics", response_class=HTMLResponse)
+def diagnostics(request: Request) -> HTMLResponse:
+    sessions: list[dict] = []
+    error: str | None = None
+    try:
+        svc.ensure_ready()
+        sessions = svc.list_sessions(limit=60, query=None)
+    except Exception as e:
+        error = f"{type(e).__name__}: {e}"
+
+    return templates.TemplateResponse(
+        "diagnostics.html",
+        {
+            "request": request,
+            "sessions": sessions,
+            "active_rowid": None,
+            "status": svc.status(),
+            "status_dict": asdict(svc.status()),
+            "error": error,
+        },
+    )
+
+
+@app.get("/tables", response_class=HTMLResponse)
+def tables(request: Request) -> HTMLResponse:
+    try:
+        svc.ensure_ready()
+        sessions = svc.list_sessions(limit=60, query=None)
+        items = svc.list_tables()
+        return templates.TemplateResponse(
+            "tables.html",
+            {
+                "request": request,
+                "sessions": sessions,
+                "active_rowid": None,
+                "tables": items,
+                "status": svc.status(),
+                "status_dict": asdict(svc.status()),
+            },
+        )
+    except Exception as e:
+        return _render_error(
+            request,
+            title="加载失败",
+            details=_safe_json({"error": f"{type(e).__name__}: {e}", "path": "/tables"}),
+            sessions=[],
+            active_rowid=None,
+        )
+
+
+@app.get("/table/{table_name}", response_class=HTMLResponse)
+def table_view(request: Request, table_name: str) -> HTMLResponse:
+    after = _to_int(request.query_params.get("after"), 0)
+    limit = _to_int(request.query_params.get("limit"), 50)
+    try:
+        svc.ensure_ready()
+        sessions = svc.list_sessions(limit=60, query=None)
+        info = svc.get_table_info(table_name)
+        page = svc.browse_table(table_name, limit=limit, after_rowid=after)
+        return templates.TemplateResponse(
+            "table.html",
+            {
+                "request": request,
+                "sessions": sessions,
+                "active_rowid": None,
+                "table": table_name,
+                "info": info,
+                "rows": page.get("rows") or [],
+                "next_after_rowid": page.get("next_after_rowid") or 0,
+                "end_reached": bool(page.get("end_reached")),
+                "limit": limit,
+                "after": after,
+                "status": svc.status(),
+                "status_dict": asdict(svc.status()),
+            },
+        )
+    except Exception as e:
+        sessions: list[dict] = []
+        try:
+            sessions = svc.list_sessions(limit=60, query=None)
+        except Exception:
+            sessions = []
+        return _render_error(
+            request,
+            title="加载失败",
+            details=_safe_json({"error": f"{type(e).__name__}: {e}", "table": table_name, "after": after, "limit": limit}),
+            sessions=sessions,
+            active_rowid=None,
+        )
+
+
+@app.get("/sql", response_class=HTMLResponse)
+def sql_console(request: Request) -> HTMLResponse:
+    # 兼容旧模板参数：q / sql
+    sql = (request.query_params.get("sql") or request.query_params.get("q") or "").strip()
+    limit = _to_int(request.query_params.get("limit"), 200)
+    rows: list[dict] | None = None
+    error: str | None = None
+
+    sessions: list[dict] = []
+    try:
+        svc.ensure_ready()
+        sessions = svc.list_sessions(limit=60, query=None)
+        if sql:
+            rows = svc.execute_readonly_sql(sql, limit=limit)
+    except Exception as e:
+        error = f"{type(e).__name__}: {e}"
+
+    return templates.TemplateResponse(
+        "sql.html",
+        {
+            "request": request,
+            "sessions": sessions,
+            "active_rowid": None,
+            "status": svc.status(),
+            "status_dict": asdict(svc.status()),
+            "sql": sql,
+            "limit": limit,
+            "rows": rows,
+            "error": error,
+        },
+    )
+
+
+@app.get("/raw/session/{recent_row_id}", response_class=JSONResponse)
+def raw_session(recent_row_id: int) -> JSONResponse:
+    svc.ensure_ready()
+    return JSONResponse(svc.get_session_raw(int(recent_row_id)))
+
+
+@app.get("/raw/message/{recent_row_id}/{msg_row_id}", response_class=JSONResponse)
+def raw_message(recent_row_id: str, msg_row_id: int) -> JSONResponse:
+    svc.ensure_ready()
+    token = (str(recent_row_id) or "").strip()
+    m = _CONV_TOKEN_RE.match(token)
+    if m:
+        kind = m.group(1)
+        conv_key = int(m.group(2))
+        return JSONResponse(svc.get_message_raw_virtual(kind=kind, conv_key=conv_key, msg_rowid=int(msg_row_id)))
+    return JSONResponse(svc.get_message_raw(int(token), int(msg_row_id)))
+
+
+@app.get("/api/status", response_class=JSONResponse)
+def api_status() -> JSONResponse:
+    """
+    给前端/脚本用的轻量状态：不强制 ensure_ready，避免每次都触发昂贵初始化。
+    """
+    return JSONResponse(asdict(svc.status()))
+
+
+@app.get("/media")
+def media_proxy(request: Request, path: str):
+    """只读本地文件代理（用于图片/视频预览）。
+
+    说明：
+    - path 必须为绝对路径且落在允许的根目录下
+    - 支持无扩展名的 QQ Cache_* 文件（通过魔数识别）
+    - 支持 Range（解决 <video> 在部分浏览器/WebView 下无法拖动/无法播放的问题）
+    """
+
+    resolved = _validate_media_path(path)
+    ext = resolved.suffix.lower()
+
+    # 先信任扩展名；否则用魔数兜底识别（QQ 的 Cache_* 文件常无扩展名）
+    media_type = _IMAGE_MIME_BY_EXT.get(ext) or _AUDIO_MIME_BY_EXT.get(ext)
+    if not media_type:
+        media_type, _ = mimetypes.guess_type(str(resolved))
+    if (ext and (ext not in _ALLOWED_IMAGE_EXTS) and (ext not in _ALLOWED_VIDEO_EXTS) and (ext not in _ALLOWED_AUDIO_EXTS)) or (not media_type):
+        magic = _detect_media_type_by_magic(resolved)
+        if magic:
+            media_type = magic
+        else:
+            raise HTTPException(status_code=400, detail=f"不支持的媒体类型（ext={ext or '(none)'}）")
+
+    try:
+        st = resolved.stat()
+        file_size = int(st.st_size)
+    except Exception:
+        file_size = 0
+
+    range_header = request.headers.get('range') or request.headers.get('Range')
+    if range_header and file_size > 0:
+        r = _parse_range_header(range_header, file_size=file_size)
+        if r is not None:
+            start, end = r
+            headers = {
+                'Content-Range': f'bytes {start}-{end}/{file_size}',
+                'Accept-Ranges': 'bytes',
+                'Content-Length': str(end - start + 1),
+                'Cache-Control': 'public, max-age=3600',
+            }
+            return StreamingResponse(
+                _iter_file_range(resolved, start=start, end=end),
+                status_code=206,
+                media_type=media_type or 'application/octet-stream',
+                headers=headers,
+            )
+
+    # 无 Range：直接 FileResponse（FastAPI/Starlette 通常也能处理 Range，但这里显式兜底）
+    return FileResponse(
+        str(resolved),
+        media_type=media_type or 'application/octet-stream',
+        headers={'Cache-Control': 'public, max-age=3600', 'Accept-Ranges': 'bytes'},
+    )

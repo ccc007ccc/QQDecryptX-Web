@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+
+{% block title %}错误{% endblock %}
+{% block topbar_title %}加载失败{% endblock %}
+
+{% block content %}
+  <div class="error-page">
+    {% include "components/error_box.html" %}
+  </div>
+{% endblock %}
+

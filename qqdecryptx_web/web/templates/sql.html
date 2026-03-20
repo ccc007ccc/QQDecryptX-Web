@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+
+{% block title %}SQL 控制台{% endblock %}
+{% block topbar_title %}SQL 控制台{% endblock %}
+{% block topbar_actions %}
+  <a class="btn" href="/">返回列表</a>
+  <span class="brand-pill">只读</span>
+{% endblock %}
+
+{% block content %}
+  <div class="card">
+    <div class="card-title">执行 SQL（只读）</div>
+    <div class="muted">
+      仅允许 <code>SELECT</code> / <code>PRAGMA</code> / <code>WITH</code>；未写 <code>LIMIT</code> 时会自动追加。
+    </div>
+    <form class="sql-form" method="get" action="/sql">
+      <textarea name="sql" placeholder="SELECT name FROM sqlite_master LIMIT 10;" spellcheck="false">{{ sql|default('')|e }}</textarea>
+      <div class="card-actions" style="align-items:center;flex-wrap:wrap;">
+        <label class="muted" style="font-size:12px;">limit</label>
+        <input name="limit" value="{{ limit|default(200) }}" style="height:34px;border-radius:10px;border:1px solid rgba(20,20,20,0.08);padding:0 10px;background:#fff;width:92px;" />
+        <button class="btn primary" type="submit">运行</button>
+        <button class="btn" type="button" data-copy-from="sql-text">复制 SQL</button>
+      </div>
+      <pre id="sql-text" class="mono-pre">{{ sql|default('')|e }}</pre>
+    </form>
+  </div>
+
+  <div class="card">
+    <div class="card-title">结果</div>
+    {% if error is defined and error %}
+      {% set title = '执行失败' %}
+      {% set pre_id = 'sql-error' %}
+      {% set details = error %}
+      {% include "components/error_box.html" %}
+    {% endif %}
+    {% if rows is defined and rows %}
+      <pre class="mono-pre">{{ rows|tojson(indent=2) }}</pre>
+    {% else %}
+      <div class="muted">暂无结果。</div>
+    {% endif %}
+  </div>
+{% endblock %}

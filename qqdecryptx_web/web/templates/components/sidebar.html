@@ -1,0 +1,65 @@
+{# Sidebar: session list + search UI #}
+{% set sessions = sessions if sessions is defined and sessions else [] %}
+{% set active_rowid = active_rowid|default(None) %}
+
+<div class="sidebar-top">
+  <div class="brand">
+    <div class="brand-title">QQDecryptX</div>
+    <div class="brand-pill">Web Debug</div>
+  </div>
+  <div class="search">
+    <input id="session-search" type="search" placeholder="搜索会话" autocomplete="off" />
+  </div>
+
+  <div class="sidebar-nav">
+    <a class="nav-link" href="/search">搜索</a>
+    <a class="nav-link" href="/channels">频道</a>
+    <a class="nav-link" href="/diagnostics">诊断</a>
+    <a class="nav-link" href="/tables">表</a>
+    <a class="nav-link" href="/sql">SQL</a>
+  </div>
+</div>
+
+<div class="session-list">
+  {% if sessions %}
+    {% for s in sessions %}
+      {% set rid = s.rowid %}
+      {% set title = s.title|default('未命名会话') %}
+      {% set preview = s.preview|default('') %}
+      {% set t = s.time|default('') %}
+      {% set ct = (s.chat_type|default(0)) %}
+      {% set is_channel = (ct == 16) %}
+      {% set is_active = (active_rowid is not none) and (rid|string == active_rowid|string) %}
+      {% set avatar_text = ('频' if is_channel else (title[:1] if title else 'Q')) %}
+
+      <a
+        class="session-item{% if is_active %} active{% endif %}"
+        href="/session/{{ rid }}"
+        data-session-item
+        data-search="{{ (title ~ ' ' ~ preview ~ ' ' ~ (rid|string) ~ ' ' ~ (s.peer|default('')))|e }}"
+        title="rowid={{ rid }}"
+      >
+        <div class="avatar{% if is_channel %} gray{% endif %}">
+          {{ avatar_text|e }}
+        </div>
+        <div>
+          <div class="session-title-row">
+            <div style="display:flex;align-items:baseline;gap:6px;min-width:0;">
+              <div class="session-title">{{ title|e }}</div>
+              {% if is_channel %}
+                <span class="pill" style="height:18px;padding:0 6px;font-size:11px;">频道</span>
+              {% endif %}
+            </div>
+            <div class="session-time">{{ t|e }}</div>
+          </div>
+          <div class="session-preview">{{ preview|e }}</div>
+        </div>
+      </a>
+    {% endfor %}
+  {% else %}
+    <div style="padding:16px 12px;color:rgba(20,20,20,0.58);font-size:13px;line-height:1.6;">
+      未加载会话。<br />
+      你可以先打开 <a href="/diagnostics" style="color:#2e6df6;">诊断</a> 查看数据库是否就绪。
+    </div>
+  {% endif %}
+</div>

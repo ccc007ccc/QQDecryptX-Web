@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+
+{% block title %}诊断{% endblock %}
+{% block topbar_title %}诊断{% endblock %}
+{% block topbar_actions %}
+  <a class="btn" href="/tables">表</a>
+  <a class="btn" href="/sql">SQL</a>
+  <span class="brand-pill">只读</span>
+{% endblock %}
+
+{% block content %}
+  <div class="welcome">
+    <h1>服务状态</h1>
+    <p>用于确认 SQLCipher backend、数据库路径与密钥推导是否成功。</p>
+    <div class="hint" style="white-space:pre-wrap;">
+ready={{ status.ready }}
+backend={{ status.backend }}
+db={{ status.db_path }}
+beacon={{ status.beacon_db_path }}
+nt_uid={{ status.nt_uid_masked }}
+rand={{ status.rand_masked }}
+key={{ status.key_masked }}
+hmac={{ status.hmac }}
+plaintext_header_size={{ status.plaintext_header_size }}
+error={{ status.error }}
+media_index_running={{ status.media_index_running }}
+media_index_indexed={{ status.media_index_indexed }}
+media_index_scanned={{ status.media_index_scanned }}
+media_index_errors={{ status.media_index_errors }}
+    </div>
+    <div class="hint" style="margin-top:10px;">
+      Termux 示例：<code>su -c 'python -m uvicorn qqdecryptx_web.webapp:app --host 0.0.0.0 --port 8000'</code>
+    </div>
+  </div>
+
+  {% if error %}
+    {% set title = '初始化失败' %}
+    {% set details = error %}
+    {% set pre_id = 'diag-error' %}
+    {% include "components/error_box.html" %}
+  {% endif %}
+{% endblock %}
+

@@ -1,0 +1,83 @@
+{# Message bubble renderer: expects `m` #}
+{% set msg_type = m.type|default('text') %}
+{% set outgoing = m.is_outgoing|default(false) %}
+{% set rid = m.rowid|default('') %}
+{% set msg_type_num = m.msg_type|default('') %}
+{% set sender = m.sender|default('未知') %}
+{% set time_text = m.time|default('') %}
+{% set content = m.content|default('') %}
+{% set media_src = m.media_src|default('') %}
+{% set media_ref = m.media_ref|default('') %}
+{% set search = (sender ~ ' ' ~ content ~ ' ' ~ (rid|string) ~ ' ' ~ (msg_type_num|string)) %}
+
+{% if msg_type == 'system' %}
+  <div class="msg-row system">
+    <div class="bubble system">
+      <div class="content-text">{{ content|e }}</div>
+    </div>
+  </div>
+{% else %}
+  <div class="msg-row {% if outgoing %}out{% else %}in{% endif %}" data-message-item data-search="{{ search|e }}">
+    <div class="bubble {% if outgoing %}out{% endif %}">
+      <div class="bubble-meta">
+        <div class="sender {% if outgoing %}out{% endif %}">
+          {{ sender|e }}
+        </div>
+        <div class="time">{{ time_text|e }}</div>
+      </div>
+
+      <div class="content-text" id="msg-text-{{ rid }}">{{ content|e }}</div>
+
+      {% if media_src %}
+        {% if msg_type == 'video' %}
+          <video class="msg-video" src="{{ media_src|e }}" controls preload="metadata"></video>
+          <a class="media-link" href="{{ media_src|e }}" target="_blank" rel="noopener" title="{{ media_ref|default(media_src)|e }}">打开视频</a>
+        {% else %}
+          <a class="media-link" href="{{ media_src|e }}" target="_blank" rel="noopener" title="{{ media_ref|default(media_src)|e }}">
+            <img class="msg-image" src="{{ media_src|e }}" loading="lazy" alt="image" />
+          </a>
+        {% endif %}
+      {% elif media_ref %}
+        <a class="media-link" href="{{ media_ref|e }}" target="_blank" rel="noopener" title="媒体链接（可能需要 rkey 或已过期）">打开媒体链接</a>
+      {% endif %}
+
+      {% if msg_type and msg_type != 'text' %}
+        <div class="content-tag">
+          <span>类型</span>
+          <code>{{ msg_type|e }}</code>
+        </div>
+      {% endif %}
+      {% if msg_type_num is not none and (msg_type_num|string) %}
+        <div class="content-tag">
+          <span>msgType</span>
+          <code>{{ msg_type_num|string|e }}</code>
+        </div>
+      {% endif %}
+
+      <div class="bubble-actions">
+        <button class="chip" type="button" data-copy-from="msg-text-{{ rid }}">复制文本</button>
+        <button class="chip" type="button" data-copy-from="msg-raw-{{ rid }}">复制源数据</button>
+        {% if active_rowid is defined and active_rowid and rid %}
+          <a class="chip" href="/raw/message/{{ active_rowid }}/{{ rid }}" target="_blank" rel="noopener">打开 raw</a>
+        {% endif %}
+      </div>
+
+      <details
+        class="details msg-details"
+        data-msg-raw-details
+        data-recent-rowid="{{ active_rowid|default('') }}"
+        data-msg-rowid="{{ rid }}"
+      >
+        <summary class="chip">源数据</summary>
+        <div class="details-body">
+          <div class="details-actions">
+            <button class="btn primary" type="button" data-copy-from="msg-raw-{{ rid }}">复制（UI）</button>
+            <button class="btn" type="button" data-copy-from="msg-db-raw-{{ rid }}">复制（DB）</button>
+          </div>
+          <pre id="msg-raw-{{ rid }}" class="mono-pre slim">{{ m|tojson(indent=2) }}</pre>
+          <pre id="msg-db-raw-{{ rid }}" class="mono-pre slim" data-db-raw>(DB raw 未加载) 展开后自动加载…</pre>
+        </div>
+      </details>
+    </div>
+  </div>
+{% endif %}

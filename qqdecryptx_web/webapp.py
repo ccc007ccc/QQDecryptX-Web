@@ -10,10 +10,12 @@ from dataclasses import asdict
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
+from starlette.applications import Starlette
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from starlette.staticfiles import StaticFiles
+from starlette.templating import Jinja2Templates
 
 from .core.service import NtqqDbService
 
@@ -24,7 +26,7 @@ WEB_DIR = BASE_DIR / "web"
 TEMPLATES_DIR = WEB_DIR / "templates"
 STATIC_DIR = WEB_DIR / "static"
 
-app = FastAPI(title="QQDecryptX Web Debug UI")
+app = Starlette()
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -253,9 +255,11 @@ def _detect_media_type_by_magic(p: Path) -> str | None:
 
     return None
 
-@app.on_event("shutdown")
+
 def _on_shutdown() -> None:
     svc.close()
+
+app.add_event_handler("shutdown", _on_shutdown)
 
 
 def _render_error(
@@ -295,7 +299,6 @@ def _to_int(value: str | None, default: int = 0) -> int:
         return default
 
 
-@app.get("/", response_class=HTMLResponse)
 def index(request: Request) -> HTMLResponse:
     q = (request.query_params.get("q") or "").strip() or None
     sessions: list[dict] = []
@@ -308,8 +311,8 @@ def index(request: Request) -> HTMLResponse:
     except Exception as e:
         error = f"{type(e).__name__}: {e}"
         note = (
-            "数据库未就绪：请按 README 安装 SQLCipher backend，并用 root 权限启动 Web 服务。"
-            "也可以通过环境变量显式指定 QQDX_DB_PATH / QQDX_BEACON_DB_PATH。"
+            "数据库未就绪：请按 README 安装 SQLCipher 后端（sqlcipher CLI 或 Python 后端），"
+            "并通过环境变量配置 QQDX_DB_PATH / QQDX_BEACON_DB_PATH。"
         )
 
     return templates.TemplateResponse(
@@ -327,7 +330,6 @@ def index(request: Request) -> HTMLResponse:
     )
 
 
-@app.get("/channels", response_class=HTMLResponse)
 def channels(request: Request) -> HTMLResponse:
     """
     频道会话页（chatType=16）：
@@ -369,14 +371,17 @@ def channels(request: Request) -> HTMLResponse:
     )
 
 
-@app.get("/conv/{kind}/{conv_key}", response_class=HTMLResponse)
-def conv_view(request: Request, kind: str, conv_key: int) -> HTMLResponse:
+def conv_view(request: Request) -> HTMLResponse:
     """通过 convKey 打开“虚拟会话”。
 
     说明：
     - 该路径不依赖 recent_contact_v3_table
     - 主要用于定位“私聊不在会话列表/搜索不到”的样本
     """
+
+    kind = str(request.path_params.get("kind") or "")
+    conv_key = request.path_params.get("conv_key")
+    conv_key_i = int(conv_key) if isinstance(conv_key, int) else _to_int(str(conv_key), 0)
 
     k = (kind or "").strip().lower()
     if k not in {"c2c", "group"}:
@@ -394,7 +399,7 @@ def conv_view(request: Request, kind: str, conv_key: int) -> HTMLResponse:
     try:
         svc.ensure_ready()
         sessions = svc.list_sessions(limit=120, query=None)
-        session_item = svc.build_virtual_session(kind=k, conv_key=int(conv_key))
+        session_item = svc.build_virtual_session(kind=k, conv_key=int(conv_key_i))
     except Exception as e:
         sessions = []
         try:
@@ -404,7 +409,7 @@ def conv_view(request: Request, kind: str, conv_key: int) -> HTMLResponse:
         return _render_error(
             request,
             title="加载失败",
-            details=_safe_json({"error": f"{type(e).__name__}: {e}", "kind": k, "conv_key": conv_key}),
+            details=_safe_json({"error": f"{type(e).__name__}: {e}", "kind": k, "conv_key": conv_key_i}),
             sessions=sessions,
             active_rowid=None,
         )
@@ -433,7 +438,6 @@ def conv_view(request: Request, kind: str, conv_key: int) -> HTMLResponse:
     )
 
 
-@app.get("/search", response_class=HTMLResponse)
 async def search_page(request: Request) -> HTMLResponse:
     """全局搜索（用于定位 missing session / message）。"""
 
@@ -481,14 +485,15 @@ async def search_page(request: Request) -> HTMLResponse:
         )
 
 
-@app.get("/api/session/{recent_row_id}/messages", response_class=JSONResponse)
-async def api_session_messages(request: Request, recent_row_id: str) -> JSONResponse:
+async def api_session_messages(request: Request) -> JSONResponse:
     """会话消息分页 API（用于前端异步渲染）。
 
     设计目标：
     - /session 先秒开返回骨架页
     - 消息页通过该 API 拉取，失败也要“快速失败”而不是让浏览器一直转圈
     """
+
+    recent_row_id = str(request.path_params.get("recent_row_id") or "")
 
     after_rowid = _to_int(request.query_params.get("after_rowid"), 0)
     after_seq = _to_int(request.query_params.get("after_seq"), 0)
@@ -570,7 +575,6 @@ async def api_session_messages(request: Request, recent_row_id: str) -> JSONResp
         )
 
 
-@app.get("/api/media/resolve", response_class=JSONResponse)
 async def api_media_resolve(request: Request) -> JSONResponse:
     """按需解析本地媒体（md5 -> 本地 Cache_*）。
 
@@ -607,8 +611,12 @@ async def api_media_resolve(request: Request) -> JSONResponse:
         return JSONResponse({"status": "error", "md5": md5, "error": f"{type(e).__name__}: {e}"}, status_code=500)
 
 
-@app.get("/session/{recent_row_id}", response_class=HTMLResponse)
-def session_view(request: Request, recent_row_id: int) -> HTMLResponse:
+def session_view(request: Request) -> HTMLResponse:
+    recent_row_id = request.path_params.get("recent_row_id")
+    recent_row_id_i = int(recent_row_id) if isinstance(recent_row_id, int) else _to_int(str(recent_row_id), 0)
+    if recent_row_id_i <= 0:
+        raise HTTPException(status_code=404, detail="recent_row_id 不合法")
+
     # 高性能 keyset paging：
     # - 优先用 msgSeq(40003) + rowid 作为游标（匹配 (40027,40003) 索引）
     # - 兼容旧参数 after（仅 rowid）
@@ -623,7 +631,7 @@ def session_view(request: Request, recent_row_id: int) -> HTMLResponse:
     try:
         svc.ensure_ready()
         sessions = svc.list_sessions(limit=120, query=None)
-        row = svc.get_session_row(int(recent_row_id))
+        row = svc.get_session_row(int(recent_row_id_i))
         if int(row.chat_type or 0) == 16:
             # 频道：暂不支持消息详情，避免误触大表/错误映射导致的“点开很慢才失败”
             return _render_error(
@@ -632,17 +640,17 @@ def session_view(request: Request, recent_row_id: int) -> HTMLResponse:
                 details=_safe_json(
                     {
                         "note": "该会话被标记为 chatType=16（频道/特殊会话）。当前仅支持会话列表与源数据采样，消息详情暂不开放。",
-                        "recent_row_id": recent_row_id,
+                        "recent_row_id": recent_row_id_i,
                         "hint": {
                             "channels_page": "/channels",
-                            "raw_session_json": f"/raw/session/{int(recent_row_id)}",
+                            "raw_session_json": f"/raw/session/{int(recent_row_id_i)}",
                             "sql_console": "/sql",
                         },
                         "session_row": asdict(row),
                     },
                 ),
                 sessions=sessions,
-                active_rowid=recent_row_id,
+                active_rowid=recent_row_id_i,
             )
 
         # 只生成会话条目（骨架页秒开），消息由前端再调 /api 拉取
@@ -660,7 +668,7 @@ def session_view(request: Request, recent_row_id: int) -> HTMLResponse:
             details=_safe_json(
                 {
                     "error": f"{type(e).__name__}: {e}",
-                    "recent_row_id": recent_row_id,
+                    "recent_row_id": recent_row_id_i,
                     "after_seq": after_seq,
                     "after_rowid": after_rowid,
                     "q": q,
@@ -669,7 +677,7 @@ def session_view(request: Request, recent_row_id: int) -> HTMLResponse:
                 },
             ),
             sessions=sessions,
-            active_rowid=recent_row_id,
+            active_rowid=recent_row_id_i,
         )
 
     return templates.TemplateResponse(
@@ -677,7 +685,7 @@ def session_view(request: Request, recent_row_id: int) -> HTMLResponse:
         {
             "request": request,
             "sessions": sessions,
-            "active_rowid": recent_row_id,
+            "active_rowid": recent_row_id_i,
             "session": session_item,
             "messages": [],
             "source": None,
@@ -696,7 +704,6 @@ def session_view(request: Request, recent_row_id: int) -> HTMLResponse:
     )
 
 
-@app.get("/diagnostics", response_class=HTMLResponse)
 def diagnostics(request: Request) -> HTMLResponse:
     sessions: list[dict] = []
     error: str | None = None
@@ -719,7 +726,6 @@ def diagnostics(request: Request) -> HTMLResponse:
     )
 
 
-@app.get("/tables", response_class=HTMLResponse)
 def tables(request: Request) -> HTMLResponse:
     try:
         svc.ensure_ready()
@@ -746,8 +752,8 @@ def tables(request: Request) -> HTMLResponse:
         )
 
 
-@app.get("/table/{table_name}", response_class=HTMLResponse)
-def table_view(request: Request, table_name: str) -> HTMLResponse:
+def table_view(request: Request) -> HTMLResponse:
+    table_name = str(request.path_params.get("table_name") or "")
     after = _to_int(request.query_params.get("after"), 0)
     limit = _to_int(request.query_params.get("limit"), 50)
     try:
@@ -787,7 +793,6 @@ def table_view(request: Request, table_name: str) -> HTMLResponse:
         )
 
 
-@app.get("/sql", response_class=HTMLResponse)
 def sql_console(request: Request) -> HTMLResponse:
     # 兼容旧模板参数：q / sql
     sql = (request.query_params.get("sql") or request.query_params.get("q") or "").strip()
@@ -820,34 +825,39 @@ def sql_console(request: Request) -> HTMLResponse:
     )
 
 
-@app.get("/raw/session/{recent_row_id}", response_class=JSONResponse)
-def raw_session(recent_row_id: int) -> JSONResponse:
+def raw_session(request: Request) -> JSONResponse:
+    recent_row_id = request.path_params.get("recent_row_id")
+    recent_row_id_i = int(recent_row_id) if isinstance(recent_row_id, int) else _to_int(str(recent_row_id), 0)
+    if recent_row_id_i <= 0:
+        raise HTTPException(status_code=404, detail="recent_row_id 不合法")
     svc.ensure_ready()
-    return JSONResponse(svc.get_session_raw(int(recent_row_id)))
+    return JSONResponse(svc.get_session_raw(int(recent_row_id_i)))
 
 
-@app.get("/raw/message/{recent_row_id}/{msg_row_id}", response_class=JSONResponse)
-def raw_message(recent_row_id: str, msg_row_id: int) -> JSONResponse:
+def raw_message(request: Request) -> JSONResponse:
+    recent_row_id = str(request.path_params.get("recent_row_id") or "")
+    msg_row_id = request.path_params.get("msg_row_id")
+    msg_row_id_i = int(msg_row_id) if isinstance(msg_row_id, int) else _to_int(str(msg_row_id), 0)
+    if msg_row_id_i <= 0:
+        raise HTTPException(status_code=404, detail="msg_row_id 不合法")
     svc.ensure_ready()
     token = (str(recent_row_id) or "").strip()
     m = _CONV_TOKEN_RE.match(token)
     if m:
         kind = m.group(1)
         conv_key = int(m.group(2))
-        return JSONResponse(svc.get_message_raw_virtual(kind=kind, conv_key=conv_key, msg_rowid=int(msg_row_id)))
-    return JSONResponse(svc.get_message_raw(int(token), int(msg_row_id)))
+        return JSONResponse(svc.get_message_raw_virtual(kind=kind, conv_key=conv_key, msg_rowid=int(msg_row_id_i)))
+    return JSONResponse(svc.get_message_raw(int(token), int(msg_row_id_i)))
 
 
-@app.get("/api/status", response_class=JSONResponse)
-def api_status() -> JSONResponse:
+def api_status(request: Request) -> JSONResponse:
     """
     给前端/脚本用的轻量状态：不强制 ensure_ready，避免每次都触发昂贵初始化。
     """
     return JSONResponse(asdict(svc.status()))
 
 
-@app.get("/media")
-def media_proxy(request: Request, path: str):
+def media_proxy(request: Request):
     """只读本地文件代理（用于图片/视频预览）。
 
     说明：
@@ -855,6 +865,10 @@ def media_proxy(request: Request, path: str):
     - 支持无扩展名的 QQ Cache_* 文件（通过魔数识别）
     - 支持 Range（解决 <video> 在部分浏览器/WebView 下无法拖动/无法播放的问题）
     """
+
+    path = (request.query_params.get("path") or "").strip()
+    if not path:
+        raise HTTPException(status_code=400, detail="缺少 path 参数")
 
     resolved = _validate_media_path(path)
     ext = resolved.suffix.lower()
@@ -900,3 +914,24 @@ def media_proxy(request: Request, path: str):
         media_type=media_type or 'application/octet-stream',
         headers={'Cache-Control': 'public, max-age=3600', 'Accept-Ranges': 'bytes'},
     )
+
+
+# ---------------------------
+# Route registration (Starlette)
+# ---------------------------
+
+app.add_route("/", index, methods=["GET"])
+app.add_route("/channels", channels, methods=["GET"])
+app.add_route("/conv/{kind:str}/{conv_key:int}", conv_view, methods=["GET"])
+app.add_route("/search", search_page, methods=["GET"])
+app.add_route("/api/session/{recent_row_id}/messages", api_session_messages, methods=["GET"])
+app.add_route("/api/media/resolve", api_media_resolve, methods=["GET"])
+app.add_route("/session/{recent_row_id:int}", session_view, methods=["GET"])
+app.add_route("/diagnostics", diagnostics, methods=["GET"])
+app.add_route("/tables", tables, methods=["GET"])
+app.add_route("/table/{table_name:str}", table_view, methods=["GET"])
+app.add_route("/sql", sql_console, methods=["GET"])
+app.add_route("/raw/session/{recent_row_id:int}", raw_session, methods=["GET"])
+app.add_route("/raw/message/{recent_row_id}/{msg_row_id:int}", raw_message, methods=["GET"])
+app.add_route("/api/status", api_status, methods=["GET"])
+app.add_route("/media", media_proxy, methods=["GET"])

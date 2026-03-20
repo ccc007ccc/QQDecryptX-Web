@@ -3,7 +3,7 @@
 这是一个 **Python Web UI**，用于更高效地查看与调试 NTQQ 的 `nt_msg.db`（SQLCipher）。
 
 定位：本工具面向 **你本人设备上的本地自有数据**，用于恢复/分析/适配调试（结构摸底），并将结论沉淀为文档，
-最终反哺 Android 端的高性能重构。
+最终沉淀为可复用的结构与适配结论。
 
 > 声明：本项目仅供学习研究与个人数据恢复用途。请勿用于任何非法用途或侵犯他人隐私/权益的行为。
 
@@ -79,31 +79,6 @@ python -m uvicorn qqdecryptx_web.webapp:app --reload --host 0.0.0.0 --port 8000
 
 - `http://127.0.0.1:8000`
 
-### Termux / Android（root）说明
-
-如果你要**原地直读** `/data/user/0/com.tencent.mobileqq/...` 下的数据库文件，需要 root 权限启动服务进程，例如：
-
-```bash
-su -c 'cd /data/data/com.termux/files/home/QQDecryptX-Web && python -m uvicorn qqdecryptx_web.webapp:app --host 0.0.0.0 --port 8000'
-```
-
-> 建议在分析前让 QQ 不再写入数据库（手动退出或 force-stop），并尽量只读打开，避免 WAL/锁带来的不一致与风险。
-
-#### ntqqvfs（Termux 必需）
-
-NTQQ 的 `nt_msg.db` 带有自定义前缀头，Termux 的 `sqlcipher` 需要通过 **自定义 VFS（ntqqvfs）** 才能原地只读打开。
-
-先编译一次（产物默认写到 `native/libntqqvfs_ext.so`）：
-
-```bash
-cd QQDecryptX-Web
-./scripts/build_ntqqvfs.sh
-```
-
-如需指定自定义路径，可设置环境变量：
-
-- `QQDX_NTQQVFS_SO=/abs/path/to/libntqqvfs_ext.so`
-
 ## SQLCipher 打开说明
 
 `nt_msg.db` 是 SQLCipher 数据库。Web 工具支持两种后端（自动择优）：
@@ -112,6 +87,19 @@ cd QQDecryptX-Web
 2) CLI 后端：`sqlcipher` 命令行（兜底）
 
 若两者都不可用，页面会提示安装方式与下一步操作。
+
+### ntqqvfs（可选）
+
+NTQQ 的 `nt_msg.db` 可能带有自定义前缀头（不符合标准 SQLite 文件头位置）。若你的后端无法直接打开，可编译并启用
+自定义 VFS（`ntqqvfs`）：
+
+```bash
+./scripts/build_ntqqvfs.sh
+```
+
+并通过环境变量显式指定：
+
+- `QQDX_NTQQVFS_SO=/abs/path/to/native/libntqqvfs_ext.so`
 
 ### 桌面分析提示
 
@@ -176,4 +164,4 @@ cp .env.example .env
 
 ## License
 
-本工具作为 QQDecryptX 的一部分，以 Apache-2.0 协议开源，详见仓库根目录的 [`LICENSE`](../../LICENSE)。
+本项目以 Apache-2.0 协议开源，详见 [`LICENSE`](LICENSE)。

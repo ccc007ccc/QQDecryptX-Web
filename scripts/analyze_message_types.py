@@ -19,7 +19,7 @@ from __future__ import annotations
 - 默认只读 BLOB 前缀；若遇到 “disk image is malformed” 则对单条降级（不读 BLOB）
 
 用法示例（Termux + root）：
-  cd tools/qqdecryptx_web
+  cd QQDecryptX-Web
   su -c '.venv/bin/python scripts/analyze_message_types.py --limit 5000 --per-type 3'
 """
 

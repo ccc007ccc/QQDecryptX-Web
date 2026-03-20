@@ -4,7 +4,7 @@ set -eu
 # 构建 ntqqvfs CLI 扩展 so（供 sqlcipher CLI / QQDecryptX Web 使用）
 #
 # 输出：
-#   tools/qqdecryptx_web/native/libntqqvfs_ext.so
+#   native/libntqqvfs_ext.so
 #
 # 说明：
 # - 该扩展使用 sqlite3ext.h 的扩展 ABI，确保注册到 **同一份** sqlite3 实例。

@@ -151,7 +151,7 @@ def _find_ntqqvfs_ext_so(explicit: str | None = None) -> str | None:
     说明：
     - Android App 侧通过 JNI/System.loadLibrary 方式加载；
       而 CLI 侧需要可被 `.load` 的 SQLite 扩展入口（sqlite3_extension_init）。
-    - 本仓库在 `tools/qqdecryptx_web/native/` 下提供了 wrapper 源码与构建脚本。
+    - 本仓库在 `native/` 下提供了 wrapper 源码与构建脚本。
     """
     candidates: list[str] = []
 
@@ -162,7 +162,7 @@ def _find_ntqqvfs_ext_so(explicit: str | None = None) -> str | None:
     if env:
         candidates.append(env)
 
-    # repo 默认路径：tools/qqdecryptx_web/native/libntqqvfs_ext.so
+    # repo 默认路径：native/libntqqvfs_ext.so
     try:
         base = Path(__file__).resolve().parents[2]
         candidates.append(str(base / "native" / "libntqqvfs_ext.so"))
@@ -343,7 +343,7 @@ class CliBackend(SqlCipherBackend):
             if not so:
                 raise FileNotFoundError(
                     "检测到 NTQQ 前缀头数据库，但未找到 ntqqvfs 扩展 so。\n"
-                    "请先运行：tools/qqdecryptx_web/scripts/build_ntqqvfs.sh\n"
+                    "请先运行：scripts/build_ntqqvfs.sh\n"
                     "或设置环境变量 QQDX_NTQQVFS_SO 指向编译产物。",
                 )
             self._use_ntqqvfs = True

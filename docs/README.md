@@ -16,7 +16,7 @@
 进入目录并安装依赖：
 
 ```bash
-cd tools/qqdecryptx_web
+cd QQDecryptX-Web
 python -m venv .venv
 . .venv/bin/activate
 python -m pip install -U pip
@@ -28,7 +28,7 @@ python -m pip install -r requirements.txt
 若要在 Termux 上**原地直读** QQ 沙盒下的 `nt_msg.db`，需要先编译一份可被 `sqlcipher` CLI 加载的 VFS 扩展：
 
 ```bash
-cd tools/qqdecryptx_web
+cd QQDecryptX-Web
 ./scripts/build_ntqqvfs.sh
 ```
 
@@ -103,7 +103,7 @@ python -m uvicorn qqdecryptx_web.webapp:app --reload --host 0.0.0.0 --port 8000
 常见方式：
 
 ```bash
-su -c 'cd /data/data/com.termux/files/home/QQDecryptX/tools/qqdecryptx_web && . .venv/bin/activate && python -m uvicorn qqdecryptx_web.webapp:app --host 0.0.0.0 --port 8000'
+su -c 'cd /data/data/com.termux/files/home/QQDecryptX-Web && . .venv/bin/activate && python -m uvicorn qqdecryptx_web.webapp:app --host 0.0.0.0 --port 8000'
 ```
 
 > 你也可以只在 root 下跑脚本（导出/采样），Web UI 在非 root 环境看“导出的 markdown/样本”，两种方式都行。

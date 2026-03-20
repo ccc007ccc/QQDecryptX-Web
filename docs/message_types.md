@@ -39,7 +39,7 @@
 运行示例（Termux + root 原地直读）：
 
 ```bash
-cd tools/qqdecryptx_web
+cd QQDecryptX-Web
 su -c '.venv/bin/python scripts/analyze_message_types.py --limit 5000 --per-type 3 --prefix-bytes 1024 --jsonl'
 ```
 
@@ -105,4 +105,3 @@ UI 建议：
   - 查看 `40800` 的 `hex16` / `asciiRuns`（只展示前缀，不要全量 dump）
 
 这样才能在不牺牲性能的前提下，把适配迭代变成“样本驱动”。
-

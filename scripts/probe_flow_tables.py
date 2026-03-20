@@ -10,7 +10,7 @@ from __future__ import annotations
 - 为“用 flow 表生成正确会话列表”提供可验证的字段假设
 
 用法示例：
-  cd tools/qqdecryptx_web
+  cd QQDecryptX-Web
   python scripts/probe_flow_tables.py --db /path/to/nt_msg.db --beacon /path/to/beacon_db
 
 说明：

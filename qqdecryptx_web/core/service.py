@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from .app_config import AppConfig
 from . import ntqq_key
 from .message_adapter import adapt
 from .proto_text import extract_best_text
@@ -605,16 +606,26 @@ class NtqqDbService:
     - 提供会话/消息/表结构查询（尽量 Keyset Paging）
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, cfg: AppConfig | None = None) -> None:
         self._lock = threading.RLock()
 
-        # 可由环境变量覆盖
-        self._env_db_path = os.getenv("QQDX_DB_PATH") or ""
-        self._env_beacon_path = os.getenv("QQDX_BEACON_DB_PATH") or ""
-        self._env_nt_uid = os.getenv("QQDX_NT_UID") or ""
-        self._env_key = os.getenv("QQDX_KEY") or ""
-        self._env_hmac = os.getenv("QQDX_HMAC") or ""
-        self._env_plaintext_header_size = os.getenv("QQDX_PLAINTEXT_HEADER_SIZE") or ""
+        # 配置优先于环境变量（支持 WebUI 动态修改并持久化）。
+        self._cfg = cfg
+        if cfg is not None:
+            self._env_db_path = (cfg.db_path or "").strip()
+            self._env_beacon_path = (cfg.beacon_db_path or "").strip()
+            self._env_nt_uid = (cfg.nt_uid or "").strip()
+            self._env_key = (cfg.key or "").strip()
+            self._env_hmac = (cfg.hmac or "").strip()
+            self._env_plaintext_header_size = (cfg.plaintext_header_size or "").strip()
+        else:
+            # 兼容旧用法：仅环境变量
+            self._env_db_path = os.getenv("QQDX_DB_PATH") or ""
+            self._env_beacon_path = os.getenv("QQDX_BEACON_DB_PATH") or ""
+            self._env_nt_uid = os.getenv("QQDX_NT_UID") or ""
+            self._env_key = os.getenv("QQDX_KEY") or ""
+            self._env_hmac = os.getenv("QQDX_HMAC") or ""
+            self._env_plaintext_header_size = os.getenv("QQDX_PLAINTEXT_HEADER_SIZE") or ""
 
         self._backend: SqlCipherBackend | None = None
         self._backend_name: str | None = None
@@ -667,9 +678,14 @@ class NtqqDbService:
         self._media_index_finished_at: float = 0.0
 
         # 扫描预算（按需解析：每个 md5 一个小预算，避免“点开会话就扫盘”）
-        self._media_scan_max_files = int(os.getenv("QQDX_MEDIA_SCAN_MAX_FILES") or "20000")
-        self._media_scan_max_seconds = float(os.getenv("QQDX_MEDIA_SCAN_MAX_SECONDS") or "6.0")
-        self._media_negative_ttl_s = float(os.getenv("QQDX_MEDIA_NEGATIVE_TTL_S") or "120")
+        if cfg is not None:
+            self._media_scan_max_files = max(200, int(cfg.media_scan_max_files or 20000))
+            self._media_scan_max_seconds = max(0.2, float(cfg.media_scan_max_seconds or 6.0))
+            self._media_negative_ttl_s = max(1.0, float(cfg.media_negative_ttl_s or 120.0))
+        else:
+            self._media_scan_max_files = int(os.getenv("QQDX_MEDIA_SCAN_MAX_FILES") or "20000")
+            self._media_scan_max_seconds = float(os.getenv("QQDX_MEDIA_SCAN_MAX_SECONDS") or "6.0")
+            self._media_negative_ttl_s = float(os.getenv("QQDX_MEDIA_NEGATIVE_TTL_S") or "120")
 
     def close(self) -> None:
         with self._lock:
@@ -762,6 +778,21 @@ class NtqqDbService:
                 media_index_scanned=int(self._media_index_scanned),
                 media_index_errors=int(self._media_index_errors),
             )
+
+    def diagnostics_media_dirs(self, *, limit: int = 80) -> dict[str, Any]:
+        """
+        诊断用：返回媒体扫描目录列表（用于排查“图片一直 miss/深度解析找不到”）。
+
+        说明：
+        - 仅做目录探测（exists/is_dir），不递归扫描
+        - limit 用于避免页面/JSON 过大
+        """
+        try:
+            lim = max(1, min(int(limit), 400))
+        except Exception:
+            lim = 80
+        dirs = self._ensure_media_dirs()
+        return {"total": int(len(dirs)), "items": [str(p) for p in dirs[:lim]]}
 
     def ensure_ready(self) -> None:
         with self._lock:
@@ -1982,6 +2013,9 @@ class NtqqDbService:
                 # QQfile_recv
                 '/storage/emulated/0/Android/data/com.tencent.mobileqq/Tencent/QQfile_recv/.thumbnails',
                 '/storage/emulated/0/Android/data/com.tencent.mobileqq/Tencent/QQfile_recv',
+                # Android 11+ Scoped Storage：部分媒体会落在 /Android/media
+                '/storage/emulated/0/Android/media/com.tencent.mobileqq/Tencent/QQfile_recv/.thumbnails',
+                '/storage/emulated/0/Android/media/com.tencent.mobileqq/Tencent/QQfile_recv',
 
                 # MobileQQ（主路径）
                 '/storage/emulated/0/Android/data/com.tencent.mobileqq/Tencent/MobileQQ/chatpic/chatimg/.thumbnails',
@@ -1992,6 +2026,15 @@ class NtqqDbService:
                 '/storage/emulated/0/Android/data/com.tencent.mobileqq/Tencent/MobileQQ/photo',
                 '/storage/emulated/0/Android/data/com.tencent.mobileqq/Tencent/MobileQQ/diskcache',
                 '/storage/emulated/0/Android/data/com.tencent.mobileqq/Tencent/MobileQQ/shortvideo',
+                # Android 11+ Scoped Storage：/Android/media 变体
+                '/storage/emulated/0/Android/media/com.tencent.mobileqq/Tencent/MobileQQ/chatpic/chatimg/.thumbnails',
+                '/storage/emulated/0/Android/media/com.tencent.mobileqq/Tencent/MobileQQ/chatpic/chatimg',
+                '/storage/emulated/0/Android/media/com.tencent.mobileqq/Tencent/MobileQQ/chatpic/chatthumb',
+                '/storage/emulated/0/Android/media/com.tencent.mobileqq/Tencent/MobileQQ/chatpic/chatraw',
+                '/storage/emulated/0/Android/media/com.tencent.mobileqq/Tencent/MobileQQ/thumb',
+                '/storage/emulated/0/Android/media/com.tencent.mobileqq/Tencent/MobileQQ/photo',
+                '/storage/emulated/0/Android/media/com.tencent.mobileqq/Tencent/MobileQQ/diskcache',
+                '/storage/emulated/0/Android/media/com.tencent.mobileqq/Tencent/MobileQQ/shortvideo',
 
                 # 外置缓存（NT/频道/播放器等可能写入此处）
                 '/storage/emulated/0/Android/data/com.tencent.mobileqq/cache/superplayer',
@@ -2018,6 +2061,7 @@ class NtqqDbService:
             # /.../Tencent/MobileQQ/<uin>/ptt
             base_roots = [
                 Path('/storage/emulated/0/Android/data/com.tencent.mobileqq/Tencent/MobileQQ'),
+                Path('/storage/emulated/0/Android/media/com.tencent.mobileqq/Tencent/MobileQQ'),
                 Path('/storage/emulated/0/tencent/MobileQQ'),
             ]
             uin_rel_dirs = [
@@ -2060,6 +2104,23 @@ class NtqqDbService:
                             add_dir(child / rel)
                 except Exception:
                     continue
+
+            # 用户配置：media_roots 同时影响 /media 白名单与“深度解析”扫盘范围。
+            # 注意：若配置过宽（例如 /storage/emulated/0），深度解析可能会变慢；建议只填 QQ 相关目录。
+            raw_roots = ""
+            try:
+                if self._cfg is not None and (self._cfg.media_roots or "").strip():
+                    raw_roots = (self._cfg.media_roots or "").strip()
+                else:
+                    raw_roots = (os.getenv("QQDX_MEDIA_ROOTS") or "").strip()
+            except Exception:
+                raw_roots = (os.getenv("QQDX_MEDIA_ROOTS") or "").strip()
+
+            if raw_roots:
+                for s in [p.strip() for p in raw_roots.split(":") if p.strip()]:
+                    if not s.startswith("/"):
+                        continue
+                    add_dir(Path(s))
 
             self._media_dirs = out
             return out

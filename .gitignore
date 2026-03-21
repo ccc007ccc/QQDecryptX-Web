@@ -1,4 +1,5 @@
 .env
+qqdx_config.json
 .venv/
 __pycache__/
 *.py[cod]

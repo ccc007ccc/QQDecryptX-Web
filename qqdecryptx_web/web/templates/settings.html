@@ -1,0 +1,122 @@
+{% extends "base.html" %}
+
+{% block title %}设置{% endblock %}
+{% block topbar_title %}设置{% endblock %}
+{% block topbar_actions %}
+  <a class="btn" href="/diagnostics">诊断</a>
+  <span class="brand-pill">可写</span>
+{% endblock %}
+
+{% block content %}
+  <div class="welcome" data-settings-page>
+    <h1>配置与媒体预览</h1>
+    <p>设置会保存到 <code>{{ config_path|default('')|e }}</code>，优先于环境变量。</p>
+    <div class="hint" style="white-space:pre-wrap;">
+提示：
+- 默认已开启图片预览（命中本地缓存即可显示）
+- 若看不到图片，通常是权限问题：建议用 root 启动，或在“媒体根目录”里配置你可读的路径
+    </div>
+  </div>
+
+  <div class="card settings-card">
+    <div class="card-title">基础</div>
+    <div class="settings-grid">
+      <div class="settings-k">媒体预览</div>
+      <div class="settings-v">
+        <label style="display:flex;align-items:center;gap:10px;">
+          <input type="checkbox" data-cfg-key="media_preview" />
+          <span>默认显示图片/视频缩略图（仅本地缓存命中）</span>
+        </label>
+      </div>
+
+      <div class="settings-k">DB 并发</div>
+      <div class="settings-v">
+        <input type="number" min="1" max="32" step="1" data-cfg-key="db_concurrency" />
+        <div class="muted" style="margin-top:6px;">sqlcipher CLI 后端建议保持 1。</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card settings-card">
+    <div class="card-title">数据库（可选）</div>
+    <div class="settings-grid">
+      <div class="settings-k">QQDX_DB_PATH</div>
+      <div class="settings-v">
+        <input type="text" placeholder="/abs/path/to/nt_msg.db" data-cfg-key="db_path" />
+      </div>
+
+      <div class="settings-k">QQDX_BEACON_DB_PATH</div>
+      <div class="settings-v">
+        <input type="text" placeholder="/abs/path/to/beacon_db_com.tencent.mobileqq" data-cfg-key="beacon_db_path" />
+      </div>
+
+      <div class="settings-k">QQDX_NT_UID</div>
+      <div class="settings-v">
+        <input type="text" placeholder="可留空（自动从 beacon_db 推导）" data-cfg-key="nt_uid" />
+      </div>
+
+      <div class="settings-k">QQDX_KEY</div>
+      <div class="settings-v">
+        <input
+          type="password"
+          placeholder="{% if key_saved %}已保存（不显示，留空表示保持不变）{% else %}留空表示自动推导{% endif %}"
+          data-cfg-key="key"
+        />
+      </div>
+
+      <div class="settings-k">QQDX_HMAC</div>
+      <div class="settings-v">
+        <input type="text" placeholder="HMAC_SHA1 / HMAC_SHA256 / HMAC_SHA512（可留空）" data-cfg-key="hmac" />
+      </div>
+
+      <div class="settings-k">QQDX_PLAINTEXT_HEADER_SIZE</div>
+      <div class="settings-v">
+        <input type="text" placeholder="可留空（自动探测）" data-cfg-key="plaintext_header_size" />
+      </div>
+    </div>
+  </div>
+
+  <div class="card settings-card">
+    <div class="card-title">媒体根目录与扫描预算</div>
+    <div class="settings-grid">
+      <div class="settings-k">媒体根目录</div>
+      <div class="settings-v">
+        <textarea
+          rows="2"
+          placeholder="冒号分隔的绝对路径；留空使用内置 QQ 白名单&#10;例：/sdcard/Android/media/com.tencent.mobileqq:/sdcard/tencent"
+          data-cfg-key="media_roots"
+        ></textarea>
+      </div>
+
+      <div class="settings-k">深度解析：最大文件数</div>
+      <div class="settings-v">
+        <input type="number" min="200" max="2000000" step="100" data-cfg-key="media_scan_max_files" />
+      </div>
+
+      <div class="settings-k">深度解析：最大秒数</div>
+      <div class="settings-v">
+        <input type="number" min="0.2" max="120" step="0.1" data-cfg-key="media_scan_max_seconds" />
+      </div>
+
+      <div class="settings-k">miss 冷却（秒）</div>
+      <div class="settings-v">
+        <input type="number" min="1" max="86400" step="1" data-cfg-key="media_negative_ttl_s" />
+      </div>
+    </div>
+
+    <div class="hint" style="margin-top:12px;white-space:pre-wrap;">
+说明：
+- “媒体根目录”会影响 /media 的白名单，且会作为“深度解析”的额外扫描目录：配得越宽，暴露面越大且扫描更慢；建议只填 QQ 相关目录
+- “深度解析”会在本地有限扫盘并计算 md5（有上限），避免 I/O 打满
+    </div>
+  </div>
+
+  <div class="card settings-card">
+    <div class="card-title">操作</div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+      <button class="btn primary" type="button" data-settings-save>保存并应用</button>
+      <button class="btn" type="button" data-settings-reload>重新加载</button>
+      <span class="muted" id="settings-msg"></span>
+    </div>
+  </div>
+{% endblock %}

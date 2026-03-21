@@ -11,7 +11,7 @@
       <link rel="stylesheet" href="/static/app.css?v={{ static_ver|default('0') }}" />
     {% endif %}
   </head>
-  <body data-active-session-rowid="{{ active_rowid|default('') }}" data-media-preview="{{ 1 if media_preview_enabled else 0 }}">
+  <body data-active-session-rowid="{{ active_rowid|default('') }}" data-media-preview="{{ 1 if (app_config is defined and app_config and app_config.media_preview) else 0 }}">
     <div class="app">
       <aside class="sidebar">
         {% include "components/sidebar.html" %}

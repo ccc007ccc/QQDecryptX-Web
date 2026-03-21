@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "host": "0.0.0.0",
+  "port": 8000,
+  "db_concurrency": 1,
+  "db_path": "",
+  "beacon_db_path": "",
+  "nt_uid": "",
+  "key": "",
+  "hmac": "",
+  "plaintext_header_size": "",
+  "media_preview": true,
+  "media_roots": "",
+  "media_scan_max_files": 20000,
+  "media_scan_max_seconds": 6.0,
+  "media_negative_ttl_s": 120.0
+}

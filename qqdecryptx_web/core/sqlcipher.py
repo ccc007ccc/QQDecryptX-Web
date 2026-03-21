@@ -104,6 +104,36 @@ class SqlCipherBackend(abc.ABC):
         self.close()
 
 
+def detect_sqlcipher_backends() -> dict[str, Any]:
+    """
+    轻量依赖检测：用于 WebUI/脚本提示下一步安装。
+
+    返回示例：
+    - sqlcipher_cli: "/data/data/.../sqlcipher" | None
+    - pysqlcipher3: true/false
+    - sqlcipher3: true/false
+    """
+
+    out: dict[str, Any] = {
+        "sqlcipher_cli": _find_sqlcipher_bin(),
+        "pysqlcipher3": False,
+        "sqlcipher3": False,
+    }
+    try:
+        from pysqlcipher3 import dbapi2 as _  # noqa: F401
+
+        out["pysqlcipher3"] = True
+    except Exception:
+        out["pysqlcipher3"] = False
+    try:
+        import sqlcipher3 as _  # type: ignore  # noqa: F401
+
+        out["sqlcipher3"] = True
+    except Exception:
+        out["sqlcipher3"] = False
+    return out
+
+
 def _find_sqlcipher_bin(explicit: str | None = None) -> str | None:
     """
     在不同环境下定位 sqlcipher 可执行文件。

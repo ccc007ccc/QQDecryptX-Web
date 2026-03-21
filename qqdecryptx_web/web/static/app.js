@@ -221,6 +221,116 @@ function qqxBindMessageRawDetails() {
   });
 }
 
+function qqxBindSettingsPage() {
+  const page = document.querySelector("[data-settings-page]");
+  if (!page) return;
+
+  const msg = document.getElementById("settings-msg");
+  const setMsg = (t) => {
+    if (!msg) return;
+    msg.textContent = (t || "").toString();
+  };
+
+  const applyCfg = (cfg) => {
+    const inputs = Array.from(document.querySelectorAll("[data-cfg-key]"));
+    for (const el of inputs) {
+      const k = el.getAttribute("data-cfg-key");
+      if (!k) continue;
+      const v = (cfg && Object.prototype.hasOwnProperty.call(cfg, k)) ? cfg[k] : null;
+
+      if (el.type === "checkbox") {
+        el.checked = !!v;
+        continue;
+      }
+
+      // key 在后端会被脱敏为 "***"：不回显，避免误覆盖
+      if (k === "key") {
+        el.value = "";
+        if (v === "***") {
+          el.placeholder = "已保存（不显示，留空表示保持不变）";
+        }
+        continue;
+      }
+
+      el.value = (v == null) ? "" : String(v);
+    }
+  };
+
+  const collect = () => {
+    const out = {};
+    const inputs = Array.from(document.querySelectorAll("[data-cfg-key]"));
+    for (const el of inputs) {
+      const k = el.getAttribute("data-cfg-key");
+      if (!k) continue;
+
+      if (el.type === "checkbox") {
+        out[k] = !!el.checked;
+        continue;
+      }
+
+      const v = (el.value == null) ? "" : String(el.value).trim();
+      // key 留空表示保持不变（由后端处理）
+      out[k] = v;
+    }
+    return out;
+  };
+
+  const load = async () => {
+    setMsg("加载中…");
+    try {
+      const r = await fetch("/api/settings", { headers: { "Accept": "application/json" } });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error((data && data.error) ? data.error : `HTTP ${r.status}`);
+      applyCfg((data && data.config) ? data.config : {});
+      setMsg("");
+    } catch (e) {
+      setMsg(`加载失败：${e && e.message ? e.message : String(e)}`);
+    }
+  };
+
+  const save = async () => {
+    setMsg("保存中…");
+    const payload = collect();
+    try {
+      const r = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept": "application/json" },
+        body: JSON.stringify(payload || {}),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !(data && data.ok)) throw new Error((data && data.error) ? data.error : `HTTP ${r.status}`);
+      applyCfg((data && data.config) ? data.config : {});
+
+      // 同步 body 标志（影响媒体预览开关）
+      try {
+        const cfg = (data && data.config) ? data.config : null;
+        if (cfg && Object.prototype.hasOwnProperty.call(cfg, "media_preview")) {
+          document.body.setAttribute("data-media-preview", cfg.media_preview ? "1" : "0");
+        }
+      } catch (_) {}
+
+      setMsg("已保存并应用");
+      setTimeout(() => setMsg(""), 1800);
+    } catch (e) {
+      setMsg(`保存失败：${e && e.message ? e.message : String(e)}`);
+    }
+  };
+
+  const btnSave = document.querySelector("[data-settings-save]");
+  if (btnSave && btnSave.getAttribute("data-bound") !== "1") {
+    btnSave.setAttribute("data-bound", "1");
+    btnSave.addEventListener("click", () => { save().catch(() => {}); });
+  }
+
+  const btnReload = document.querySelector("[data-settings-reload]");
+  if (btnReload && btnReload.getAttribute("data-bound") !== "1") {
+    btnReload.setAttribute("data-bound", "1");
+    btnReload.addEventListener("click", () => { load().catch(() => {}); });
+  }
+
+  load().catch(() => {});
+}
+
 function qqxEscapeHtml(s) {
   return (s || "").toString()
     .replace(/&/g, "&amp;")
@@ -236,6 +346,22 @@ function qqxIsMediaPreviewEnabled() {
     return (v === "1" || v === "true" || v === "yes" || v === "on");
   } catch (_) {
     return false;
+  }
+}
+
+function qqxBuildMediaDownloadUrl(src, name) {
+  const s = (src || "").toString().trim();
+  if (!s) return "";
+  try {
+    const u = new URL(s, window.location.origin);
+    // 仅对本站的 /media 生效（避免污染远程 URL）
+    if (u.origin !== window.location.origin) return s;
+    if (u.pathname !== "/media") return s;
+    u.searchParams.set("download", "1");
+    if (name) u.searchParams.set("name", String(name));
+    return u.pathname + "?" + u.searchParams.toString();
+  } catch (_) {
+    return s;
   }
 }
 
@@ -274,6 +400,9 @@ function qqxRenderMessageBubble(m, recentRowId) {
   const escMediaFileid = qqxEscapeHtml(mediaFileid);
   const escMediaAppid = qqxEscapeHtml(mediaAppid);
   const escConvKey = qqxEscapeHtml(convKey);
+
+  const dlName = mediaMd5 ? `qqdx_${mediaMd5}` : (rid ? `qqdx_media_${rid}` : "qqdx_media");
+  const mediaDownloadUrl = mediaSrc ? qqxBuildMediaDownloadUrl(mediaSrc, dlName) : "";
 
   let mediaHtml = "";
   if (mediaSrc) {
@@ -345,6 +474,10 @@ function qqxRenderMessageBubble(m, recentRowId) {
     ? `<a class="chip" href="/raw/message/${encodeURIComponent(recentRowId)}/${encodeURIComponent(rid)}" target="_blank" rel="noopener">打开 raw</a>`
     : "";
 
+  const mediaExportBtn = (mediaDownloadUrl && mediaDownloadUrl !== mediaSrc)
+    ? `<a class="chip" href="${qqxEscapeHtml(mediaDownloadUrl)}" download>导出媒体</a>`
+    : "";
+
   const mediaCopyBtn = mediaRef
     ? `<button class="chip" type="button" data-copy-text="${escMediaRef}">复制媒体链接</button>`
     : "";
@@ -365,6 +498,7 @@ function qqxRenderMessageBubble(m, recentRowId) {
       <div class="bubble-actions">
         <button class="chip" type="button" data-copy-from="msg-text-${rid}">复制文本</button>
         <button class="chip" type="button" data-copy-from="msg-raw-${rid}">复制源数据</button>
+        ${mediaExportBtn}
         ${mediaCopyBtn}
         ${openRawLink}
       </div>
@@ -503,22 +637,37 @@ async function qqxResolveMediaBox(el) {
         const escSrc = qqxEscapeHtml(src);
         const title = ref ? qqxEscapeHtml(ref) : escSrc;
 
+        const dlUrl = qqxBuildMediaDownloadUrl(src, md5 ? `qqdx_${md5}` : "qqdx_media");
+        const exportBtn = (dlUrl && dlUrl !== src)
+          ? `<a class="chip" href="${qqxEscapeHtml(dlUrl)}" download>导出</a>`
+          : "";
+        const copyBtn = ref
+          ? `<button class="chip" type="button" data-copy-text="${qqxEscapeHtml(ref)}">复制媒体链接</button>`
+          : "";
+        const actionsHtml = (exportBtn || copyBtn)
+          ? `<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">${exportBtn}${copyBtn}</div>`
+          : "";
+
         const isVideo = (kind === "video");
         const isAudio = (kind === "audio");
         if (isVideo) {
           el.innerHTML = `
             <video class="msg-video" src="${escSrc}" controls preload="metadata"></video>
-            <a class="media-link" href="${escSrc}" target="_blank" rel="noopener" title="${title}">打开视频</a>`;
+            <a class="media-link" href="${escSrc}" target="_blank" rel="noopener" title="${title}">打开视频</a>
+            ${actionsHtml}`;
         } else if (isAudio) {
           el.innerHTML = `
             <audio class="msg-audio" src="${escSrc}" controls preload="none"></audio>
-            <a class="media-link" href="${escSrc}" target="_blank" rel="noopener" title="${title}">打开音频</a>`;
+            <a class="media-link" href="${escSrc}" target="_blank" rel="noopener" title="${title}">打开音频</a>
+            ${actionsHtml}`;
         } else {
           el.innerHTML = `
             <a class="media-link" href="${escSrc}" target="_blank" rel="noopener" title="${title}">
               <img class="msg-image" src="${escSrc}" loading="lazy" alt="image" />
-            </a>`;
+            </a>
+            ${actionsHtml}`;
         }
+        qqxBindCopyButtons();
 
         el.setAttribute("data-media-resolved", "1");
         el.removeAttribute("data-media-resolving");
@@ -529,19 +678,53 @@ async function qqxResolveMediaBox(el) {
 
       if (data && data.status === "miss") {
         const reason = (data && data.reason) ? String(data.reason) : "";
+        const hitPath = (data && data.hit_path) ? String(data.hit_path) : "";
+        const errDetail = (data && data.error) ? String(data.error) : "";
+        const allowedRoots = (data && data.allowed_roots) ? data.allowed_roots : null;
         const best = (data && data.files_in_chat_best) ? data.files_in_chat_best : null;
         const bestText = best ? (() => { try { return JSON.stringify(best, null, 2); } catch (_) { return String(best); } })() : "";
 
         if (!force) {
-          const msg = (reason === "no_local_cache")
-            ? "本地缓存未命中（离线无法拉取；可尝试手动深度解析）"
-            : "本地缓存未命中（可尝试手动深度解析）";
-          const metaHtml = bestText ? `<details class="details"><summary class="chip">files_in_chat 元数据</summary><pre class="mono-pre slim">${qqxEscapeHtml(bestText)}</pre></details>` : "";
+          let msg = "本地缓存未命中（可尝试手动深度解析）";
+          if (reason === "no_local_cache") {
+            msg = "本地缓存未命中（离线无法拉取；可尝试手动深度解析）";
+          } else if (reason === "not_allowed") {
+            msg = "已命中本地文件，但被 /media 白名单拦截：请到 /settings 配置“媒体根目录”包含该路径。";
+          } else if (reason === "permission") {
+            msg = "已命中本地文件，但无权限读取：请确认以 root 启动，或在 /settings 配置可读的媒体根目录。";
+          } else if (reason === "not_found") {
+            msg = "已命中路径但文件不存在（可能已被清理）。";
+          } else if (reason === "proxy_denied") {
+            msg = "已命中本地文件，但 /media 代理拒绝访问（请检查媒体根目录/权限）。";
+          }
+
+          const dbg = {};
+          if (hitPath) dbg.hit_path = hitPath;
+          if (errDetail) dbg.error = errDetail;
+          if (allowedRoots) dbg.allowed_roots = allowedRoots;
+          if (best) dbg.files_in_chat_best = best;
+          let dbgText = "";
+          try {
+            dbgText = JSON.stringify(dbg, null, 2);
+          } catch (_) {
+            dbgText = "";
+          }
+
+          const metaHtml = dbgText && dbgText !== "{}"
+            ? `<details class="details"><summary class="chip">调试信息</summary><pre class="mono-pre slim">${qqxEscapeHtml(dbgText)}</pre></details>`
+            : (bestText ? `<details class="details"><summary class="chip">files_in_chat 元数据</summary><pre class="mono-pre slim">${qqxEscapeHtml(bestText)}</pre></details>` : "");
           const copyBtn = ref ? `<button class="chip" type="button" data-copy-text="${qqxEscapeHtml(ref)}">复制媒体链接</button>` : "";
+          const settingsBtn = (reason === "not_allowed" || reason === "permission" || reason === "proxy_denied")
+            ? `<a class="btn" href="/settings" target="_blank" rel="noopener">去设置</a>`
+            : "";
+          const deepBtn = (reason === "not_allowed" || reason === "permission" || reason === "proxy_denied")
+            ? ""
+            : `<button class="btn primary" type="button" data-media-force-btn>深度解析</button>`;
           el.innerHTML = `
             <div class="media-note">${qqxEscapeHtml(msg)}</div>
             <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
-              <button class="btn primary" type="button" data-media-force-btn>深度解析</button>
+              ${deepBtn}
+              ${settingsBtn}
               ${copyBtn}
             </div>
             ${metaHtml}
@@ -839,6 +1022,7 @@ document.addEventListener("DOMContentLoaded", () => {
   qqxBindMessageSearch();
   qqxBindDeepSearch();
   qqxBindMessageRawDetails();
+  qqxBindSettingsPage();
   qqxLoadSessionMessages();
   qqxAutoScrollSessionBottom();
   qqxBindLazyMedia();

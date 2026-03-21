@@ -5,6 +5,9 @@ import re
 import anyio
 import mimetypes
 import os
+import stat
+import sys
+import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -17,6 +20,8 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Stream
 from starlette.staticfiles import StaticFiles
 from starlette.templating import Jinja2Templates
 
+from .core.app_config import AppConfig, load_config, save_config, update_config
+from .core.sqlcipher import detect_sqlcipher_backends
 from .core.service import NtqqDbService
 
 load_dotenv()
@@ -47,19 +52,39 @@ def _calc_static_ver() -> str:
 STATIC_VER = _calc_static_ver()
 templates.env.globals['static_ver'] = STATIC_VER
 
-MEDIA_PREVIEW_ENABLED = (os.getenv('QQDX_MEDIA_PREVIEW') or '').strip().lower() in {'1','true','yes','on'}
-templates.env.globals['media_preview_enabled'] = MEDIA_PREVIEW_ENABLED
+_cfg, _cfg_path = load_config()
 
-svc = NtqqDbService()
-
-# 限制 DB/RootService 相关的并发线程数量：避免多请求同时卡在同一条 sqlcipher CLI 上导致
-# “超时→abandon→线程堆积→看起来像卡死必须重启”。
-DB_LIMITER = anyio.CapacityLimiter(int(os.getenv("QQDX_DB_CONCURRENCY") or "1"))
+# 全局状态（允许被 /settings 动态更新）
+app.state.cfg_lock = threading.RLock()
+app.state.config = _cfg
+app.state.config_path = _cfg_path
+app.state.db_limiter = anyio.CapacityLimiter(int(_cfg.db_concurrency or 1))
+app.state.svc = NtqqDbService(cfg=_cfg)
 
 
 _MD5_HEX_RE = re.compile(r"^[0-9a-f]{32}$")
 
 _CONV_TOKEN_RE = re.compile(r"^conv:(c2c|group):(\d+)$")
+
+
+def _get_cfg(request: Request) -> AppConfig:
+    with request.app.state.cfg_lock:
+        return request.app.state.config
+
+
+def _get_cfg_path(request: Request) -> Path:
+    with request.app.state.cfg_lock:
+        return request.app.state.config_path
+
+
+def _get_svc(request: Request) -> NtqqDbService:
+    with request.app.state.cfg_lock:
+        return request.app.state.svc
+
+
+def _get_db_limiter(request: Request) -> anyio.CapacityLimiter:
+    with request.app.state.cfg_lock:
+        return request.app.state.db_limiter
 
 
 
@@ -96,18 +121,79 @@ _DEFAULT_MEDIA_ROOTS = [
     "/data/data/com.tencent.mobileqq",
     "/storage/emulated/0/Android/data/com.tencent.mobileqq",
     "/sdcard/Android/data/com.tencent.mobileqq",
+    "/storage/emulated/0/Android/media/com.tencent.mobileqq",
+    "/sdcard/Android/media/com.tencent.mobileqq",
     "/storage/emulated/0/tencent",
     "/sdcard/tencent",
 ]
+
+_BOOL_TRUE = {"1", "true", "yes", "on"}
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_EXT_BY_MIME = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+    "video/mp4": ".mp4",
+    "audio/amr": ".amr",
+    "audio/silk": ".silk",
+    "audio/opus": ".opus",
+    "audio/ogg": ".ogg",
+    "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/aac": ".aac",
+    "audio/wav": ".wav",
+    "audio/flac": ".flac",
+}
+
+
+def _parse_bool(value: str | None) -> bool:
+    return (value or "").strip().lower() in _BOOL_TRUE
+
+
+def _sanitize_download_name(name: str | None) -> str | None:
+    """生成安全的下载文件名（避免 header 注入与奇怪字符）。"""
+
+    if not name:
+        return None
+    s = str(name).strip()
+    if not s:
+        return None
+
+    # 去掉路径部分
+    s = s.split("/")[-1].split("\\")[-1]
+    s = s.replace("\r", "").replace("\n", "")
+    s = _SAFE_NAME_RE.sub("_", s).strip("._")
+    if not s:
+        return None
+
+    # 限制长度：保留扩展名
+    if len(s) > 120:
+        base, dot, ext = s.rpartition(".")
+        if dot and ext and 1 <= len(ext) <= 8:
+            base = base[: max(1, 120 - (len(ext) + 1))]
+            s = base + "." + ext
+        else:
+            s = s[:120]
+
+    return s
 
 
 def _iter_media_roots() -> list[Path]:
     """
     允许访问的媒体根目录：
     - 默认仅允许 QQ 相关目录
-    - 允许通过 env `QQDX_MEDIA_ROOTS` 覆盖（冒号分隔）
+    - 允许通过配置文件（或 env `QQDX_MEDIA_ROOTS`）覆盖（冒号分隔）
     """
-    raw = (os.getenv("QQDX_MEDIA_ROOTS") or "").strip()
+    raw = ""
+    try:
+        with app.state.cfg_lock:
+            raw = (app.state.config.media_roots or "").strip()
+    except Exception:
+        raw = ""
+    if not raw:
+        raw = (os.getenv("QQDX_MEDIA_ROOTS") or "").strip()
     roots = [p.strip() for p in raw.split(":") if p.strip()] if raw else list(_DEFAULT_MEDIA_ROOTS)
     out: list[Path] = []
     for r in roots:
@@ -137,11 +223,21 @@ def _validate_media_path(path_str: str) -> Path:
         resolved = p.resolve(strict=True)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="文件不存在")
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="无权限访问该路径（PermissionError）")
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"非法路径：{type(e).__name__}: {e}")
 
-    if not resolved.is_file():
-        raise HTTPException(status_code=400, detail="目标不是文件")
+    try:
+        st = resolved.stat()
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="文件不存在")
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="无权限读取目标文件（PermissionError）")
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"无法读取文件属性：{type(e).__name__}: {e}")
+    if not stat.S_ISREG(int(st.st_mode)):
+        raise HTTPException(status_code=400, detail="目标不是普通文件")
 
     roots = [_r.resolve(strict=False) for _r in _iter_media_roots()]
     ok = any(_is_under_root(resolved, root) for root in roots)
@@ -257,7 +353,12 @@ def _detect_media_type_by_magic(p: Path) -> str | None:
 
 
 def _on_shutdown() -> None:
-    svc.close()
+    try:
+        with app.state.cfg_lock:
+            s = app.state.svc
+        s.close()
+    except Exception:
+        pass
 
 app.add_event_handler("shutdown", _on_shutdown)
 
@@ -272,16 +373,14 @@ def _render_error(
 ) -> HTMLResponse:
     return templates.TemplateResponse(
         "error.html",
-        {
-            "request": request,
-            "title": title,
-            "details": details,
-            "pre_id": "error-details",
-            "sessions": sessions or [],
-            "active_rowid": active_rowid,
-            "status": svc.status(),
-            "status_dict": asdict(svc.status()),
-        },
+        _template_ctx(
+            request,
+            title=title,
+            details=details,
+            pre_id="error-details",
+            sessions=sessions or [],
+            active_rowid=active_rowid,
+        ),
     )
 
 
@@ -299,7 +398,49 @@ def _to_int(value: str | None, default: int = 0) -> int:
         return default
 
 
+def _template_ctx(request: Request, **extra) -> dict:
+    """统一模板上下文，避免到处重复 status/config 传参。"""
+
+    svc = _get_svc(request)
+    st = svc.status()
+    cfg = _get_cfg(request)
+    out = {
+        "request": request,
+        "status": st,
+        "status_dict": asdict(st),
+        "app_config": cfg,
+        "config_path": str(_get_cfg_path(request)),
+    }
+    out.update(extra)
+    return out
+
+
+def _apply_config(cfg: AppConfig, *, save: bool = True) -> None:
+    """
+    应用新配置到全局状态：
+    - 更新 app.state.config / limiter / service
+    - 可选：落盘保存
+    """
+
+    old: NtqqDbService | None = None
+    with app.state.cfg_lock:
+        if save:
+            save_config(cfg, app.state.config_path)
+        old = app.state.svc
+        app.state.config = cfg
+        app.state.db_limiter = anyio.CapacityLimiter(int(cfg.db_concurrency or 1))
+        app.state.svc = NtqqDbService(cfg=cfg)
+
+    # 释放锁后再关闭旧服务，避免阻塞其它请求
+    try:
+        if old is not None:
+            old.close()
+    except Exception:
+        pass
+
+
 def index(request: Request) -> HTMLResponse:
+    svc = _get_svc(request)
     q = (request.query_params.get("q") or "").strip() or None
     sessions: list[dict] = []
     error: str | None = None
@@ -312,21 +453,19 @@ def index(request: Request) -> HTMLResponse:
         error = f"{type(e).__name__}: {e}"
         note = (
             "数据库未就绪：请按 README 安装 SQLCipher 后端（sqlcipher CLI 或 Python 后端），"
-            "并通过环境变量配置 QQDX_DB_PATH / QQDX_BEACON_DB_PATH。"
+            "并在 /settings（或配置文件）中配置 db_path / beacon_db_path。"
         )
 
     return templates.TemplateResponse(
         "index.html",
-        {
-            "request": request,
-            "sessions": sessions,
-            "active_rowid": None,
-            "error": error,
-            "note": note,
-            "q": q or "",
-            "status": svc.status(),
-            "status_dict": asdict(svc.status()),
-        },
+        _template_ctx(
+            request,
+            sessions=sessions,
+            active_rowid=None,
+            error=error,
+            note=note,
+            q=q or "",
+        ),
     )
 
 
@@ -337,6 +476,7 @@ def channels(request: Request) -> HTMLResponse:
     - 暂不支持消息详情（点击条目会进入占位页/源数据）
     """
 
+    svc = _get_svc(request)
     q_raw = (request.query_params.get("q") or "").strip()
 
     try:
@@ -359,15 +499,13 @@ def channels(request: Request) -> HTMLResponse:
 
     return templates.TemplateResponse(
         "channels.html",
-        {
-            "request": request,
-            "sessions": sessions,
-            "active_rowid": None,
-            "channels": channels_items,
-            "q": q_raw,
-            "status": svc.status(),
-            "status_dict": asdict(svc.status()),
-        },
+        _template_ctx(
+            request,
+            sessions=sessions,
+            active_rowid=None,
+            channels=channels_items,
+            q=q_raw,
+        ),
     )
 
 
@@ -379,6 +517,7 @@ def conv_view(request: Request) -> HTMLResponse:
     - 主要用于定位“私聊不在会话列表/搜索不到”的样本
     """
 
+    svc = _get_svc(request)
     kind = str(request.path_params.get("kind") or "")
     conv_key = request.path_params.get("conv_key")
     conv_key_i = int(conv_key) if isinstance(conv_key, int) else _to_int(str(conv_key), 0)
@@ -416,31 +555,30 @@ def conv_view(request: Request) -> HTMLResponse:
 
     return templates.TemplateResponse(
         "session_async.html",
-        {
-            "request": request,
-            "sessions": sessions,
-            "active_rowid": None,
-            "session": session_item,
-            "messages": [],
-            "source": None,
-            "next_after_rowid": 0,
-            "next_after_seq": 0,
-            "end_reached": False,
-            "q": q or "",
-            "deep": deep,
-            "mode": mode,
-            "after_rowid": after_rowid,
-            "after_seq": after_seq,
-            "search": None,
-            "status": svc.status(),
-            "status_dict": asdict(svc.status()),
-        },
+        _template_ctx(
+            request,
+            sessions=sessions,
+            active_rowid=None,
+            session=session_item,
+            messages=[],
+            source=None,
+            next_after_rowid=0,
+            next_after_seq=0,
+            end_reached=False,
+            q=q or "",
+            deep=deep,
+            mode=mode,
+            after_rowid=after_rowid,
+            after_seq=after_seq,
+            search=None,
+        ),
     )
 
 
 async def search_page(request: Request) -> HTMLResponse:
     """全局搜索（用于定位 missing session / message）。"""
 
+    svc = _get_svc(request)
     q = (request.query_params.get("q") or "").strip()
 
     try:
@@ -452,20 +590,22 @@ async def search_page(request: Request) -> HTMLResponse:
                 msgs = svc.search_buddy_messages(query=q, limit=120) if q else {"query": "", "rows": [], "end_reached": True}
                 return sessions, contacts, msgs
 
-            sessions, contacts, msgs = await anyio.to_thread.run_sync(work, abandon_on_cancel=True, limiter=DB_LIMITER)
+            sessions, contacts, msgs = await anyio.to_thread.run_sync(
+                work,
+                abandon_on_cancel=True,
+                limiter=_get_db_limiter(request),
+            )
 
         return templates.TemplateResponse(
             "search.html",
-            {
-                "request": request,
-                "sessions": sessions,
-                "active_rowid": None,
-                "q": q,
-                "contacts": contacts,
-                "buddy_msgs": msgs,
-                "status": svc.status(),
-                "status_dict": asdict(svc.status()),
-            },
+            _template_ctx(
+                request,
+                sessions=sessions,
+                active_rowid=None,
+                q=q,
+                contacts=contacts,
+                buddy_msgs=msgs,
+            ),
         )
     except TimeoutError:
         return _render_error(
@@ -493,6 +633,7 @@ async def api_session_messages(request: Request) -> JSONResponse:
     - 消息页通过该 API 拉取，失败也要“快速失败”而不是让浏览器一直转圈
     """
 
+    svc = _get_svc(request)
     recent_row_id = str(request.path_params.get("recent_row_id") or "")
 
     after_rowid = _to_int(request.query_params.get("after_rowid"), 0)
@@ -542,7 +683,11 @@ async def api_session_messages(request: Request) -> JSONResponse:
                     mode=mode,
                 )
 
-            page = await anyio.to_thread.run_sync(work, abandon_on_cancel=True, limiter=DB_LIMITER)
+            page = await anyio.to_thread.run_sync(
+                work,
+                abandon_on_cancel=True,
+                limiter=_get_db_limiter(request),
+            )
 
         return JSONResponse(page)
     except TimeoutError:
@@ -584,6 +729,7 @@ async def api_media_resolve(request: Request) -> JSONResponse:
     - 因此：媒体显示必须优先本地缓存命中；这里提供懒加载 + 后台有界扫描。
     """
 
+    svc = _get_svc(request)
     md5 = (request.query_params.get("md5") or "").strip().lower()
     kind = (request.query_params.get("kind") or "").strip().lower() or None
     force = _to_int(request.query_params.get("force"), 0) == 1
@@ -601,9 +747,48 @@ async def api_media_resolve(request: Request) -> JSONResponse:
         svc.ensure_ready()
         with anyio.fail_after(2.0):
             def work():
-                return svc.resolve_media_by_md5(md5, kind=kind, force_scan=force, conv_key=conv_key_v, time_sec=time_sec_v, expected_size=expected_size_v)
+                return svc.resolve_media_by_md5(
+                    md5,
+                    kind=kind,
+                    force_scan=force,
+                    conv_key=conv_key_v,
+                    time_sec=time_sec_v,
+                    expected_size=expected_size_v,
+                )
 
-            out = await anyio.to_thread.run_sync(work, abandon_on_cancel=True, limiter=DB_LIMITER)
+            out = await anyio.to_thread.run_sync(
+                work,
+                abandon_on_cancel=True,
+                limiter=_get_db_limiter(request),
+            )
+        # 若命中本地文件：提前做一次 /media 同款校验，避免前端拿到 src 但实际 403/无权限导致“空白破图”。
+        try:
+            if isinstance(out, dict) and (out.get("status") == "hit"):
+                p = (out.get("path") or "").strip()
+                if p:
+                    _validate_media_path(p)
+        except HTTPException as e:
+            detail = getattr(e, "detail", None) or str(e)
+            p = (out.get("path") or "").strip() if isinstance(out, dict) else ""
+
+            reason = "proxy_denied"
+            msg = str(detail or "")
+            if int(getattr(e, "status_code", 0) or 0) == 403:
+                reason = "not_allowed" if ("不在允许的根目录" in msg) else "permission"
+            elif int(getattr(e, "status_code", 0) or 0) == 404:
+                reason = "not_found"
+
+            roots = [str(r) for r in _iter_media_roots()]
+            out = {
+                "status": "miss",
+                "md5": md5,
+                "reason": reason,
+                "error": detail,
+                "hit_path": p or None,
+                "allowed_roots": roots[:12],
+                "allowed_roots_total": len(roots),
+            }
+
         return JSONResponse(out)
     except TimeoutError:
         return JSONResponse({"status": "pending", "md5": md5, "error": "TimeoutError: resolve 超时"}, status_code=504)
@@ -612,6 +797,7 @@ async def api_media_resolve(request: Request) -> JSONResponse:
 
 
 def session_view(request: Request) -> HTMLResponse:
+    svc = _get_svc(request)
     recent_row_id = request.path_params.get("recent_row_id")
     recent_row_id_i = int(recent_row_id) if isinstance(recent_row_id, int) else _to_int(str(recent_row_id), 0)
     if recent_row_id_i <= 0:
@@ -682,65 +868,140 @@ def session_view(request: Request) -> HTMLResponse:
 
     return templates.TemplateResponse(
         "session_async.html",
-        {
-            "request": request,
-            "sessions": sessions,
-            "active_rowid": recent_row_id_i,
-            "session": session_item,
-            "messages": [],
-            "source": None,
-            "next_after_rowid": 0,
-            "next_after_seq": 0,
-            "end_reached": False,
-            "q": q or "",
-            "deep": deep,
-            "mode": mode,
-            "after_rowid": after_rowid,
-            "after_seq": after_seq,
-            "search": None,
-            "status": svc.status(),
-            "status_dict": asdict(svc.status()),
-        },
+        _template_ctx(
+            request,
+            sessions=sessions,
+            active_rowid=recent_row_id_i,
+            session=session_item,
+            messages=[],
+            source=None,
+            next_after_rowid=0,
+            next_after_seq=0,
+            end_reached=False,
+            q=q or "",
+            deep=deep,
+            mode=mode,
+            after_rowid=after_rowid,
+            after_seq=after_seq,
+            search=None,
+        ),
     )
 
 
 def diagnostics(request: Request) -> HTMLResponse:
+    svc = _get_svc(request)
     sessions: list[dict] = []
     error: str | None = None
+    deps: dict = {}
     try:
         svc.ensure_ready()
         sessions = svc.list_sessions(limit=60, query=None)
     except Exception as e:
         error = f"{type(e).__name__}: {e}"
 
+    try:
+        deps = detect_sqlcipher_backends()
+        deps.update(
+            {
+                "python": sys.version.split()[0],
+                "python_executable": sys.executable,
+                "cwd": os.getcwd(),
+                "is_root": (int(os.geteuid()) == 0) if hasattr(os, "geteuid") else None,
+                "config_path": str(_get_cfg_path(request)),
+            },
+        )
+        try:
+            deps["media_dirs"] = svc.diagnostics_media_dirs(limit=120)
+        except Exception:
+            pass
+        if (not deps.get("sqlcipher_cli")) and (not deps.get("pysqlcipher3")) and (not deps.get("sqlcipher3")):
+            deps["hint"] = "未检测到可用 SQLCipher 后端：可优先安装 sqlcipher CLI（Termux: pkg install sqlcipher）。"
+        if deps.get("is_root") is False:
+            deps["hint_root"] = "当前非 root：若需要读取 QQ 私有目录（/data/user/0/...），请重新启动（默认会自动提权），或用 ./scripts/run.sh。"
+    except Exception:
+        deps = {}
+
     return templates.TemplateResponse(
         "diagnostics.html",
+        _template_ctx(
+            request,
+            sessions=sessions,
+            active_rowid=None,
+            error=error,
+            deps=deps,
+        ),
+    )
+
+
+def settings_page(request: Request) -> HTMLResponse:
+    """设置页：修改并持久化 qqdx_config.json（优先于环境变量）。"""
+
+    svc = _get_svc(request)
+    sessions: list[dict] = []
+    try:
+        svc.ensure_ready()
+        sessions = svc.list_sessions(limit=60, query=None)
+    except Exception:
+        sessions = []
+
+    cfg = _get_cfg(request)
+    return templates.TemplateResponse(
+        "settings.html",
+        _template_ctx(
+            request,
+            sessions=sessions,
+            active_rowid=None,
+            key_saved=bool((cfg.key or "").strip()),
+        ),
+    )
+
+
+def api_settings_get(request: Request) -> JSONResponse:
+    cfg = _get_cfg(request)
+    return JSONResponse(
         {
-            "request": request,
-            "sessions": sessions,
-            "active_rowid": None,
-            "status": svc.status(),
-            "status_dict": asdict(svc.status()),
-            "error": error,
+            "config": cfg.to_public_dict(),
+            "config_path": str(_get_cfg_path(request)),
+        },
+    )
+
+
+async def api_settings_update(request: Request) -> JSONResponse:
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = None
+
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "InvalidRequest: body 必须是 JSON object"}, status_code=400)
+
+    old = _get_cfg(request)
+    new_cfg = update_config(old, payload)
+    _apply_config(new_cfg, save=True)
+
+    return JSONResponse(
+        {
+            "ok": True,
+            "config": new_cfg.to_public_dict(),
+            "config_path": str(_get_cfg_path(request)),
         },
     )
 
 
 def tables(request: Request) -> HTMLResponse:
+    svc = _get_svc(request)
     try:
         svc.ensure_ready()
         sessions = svc.list_sessions(limit=60, query=None)
         items = svc.list_tables()
         return templates.TemplateResponse(
             "tables.html",
-            {
-                "request": request,
-                "sessions": sessions,
-                "active_rowid": None,
-                "tables": items,
-                "status": svc.status(),
-                "status_dict": asdict(svc.status()),
-            },
+            _template_ctx(
+                request,
+                sessions=sessions,
+                active_rowid=None,
+                tables=items,
+            ),
         )
     except Exception as e:
         return _render_error(
@@ -753,6 +1014,7 @@ def tables(request: Request) -> HTMLResponse:
 
 
 def table_view(request: Request) -> HTMLResponse:
+    svc = _get_svc(request)
     table_name = str(request.path_params.get("table_name") or "")
     after = _to_int(request.query_params.get("after"), 0)
     limit = _to_int(request.query_params.get("limit"), 50)
@@ -763,20 +1025,18 @@ def table_view(request: Request) -> HTMLResponse:
         page = svc.browse_table(table_name, limit=limit, after_rowid=after)
         return templates.TemplateResponse(
             "table.html",
-            {
-                "request": request,
-                "sessions": sessions,
-                "active_rowid": None,
-                "table": table_name,
-                "info": info,
-                "rows": page.get("rows") or [],
-                "next_after_rowid": page.get("next_after_rowid") or 0,
-                "end_reached": bool(page.get("end_reached")),
-                "limit": limit,
-                "after": after,
-                "status": svc.status(),
-                "status_dict": asdict(svc.status()),
-            },
+            _template_ctx(
+                request,
+                sessions=sessions,
+                active_rowid=None,
+                table=table_name,
+                info=info,
+                rows=page.get("rows") or [],
+                next_after_rowid=page.get("next_after_rowid") or 0,
+                end_reached=bool(page.get("end_reached")),
+                limit=limit,
+                after=after,
+            ),
         )
     except Exception as e:
         sessions: list[dict] = []
@@ -794,6 +1054,7 @@ def table_view(request: Request) -> HTMLResponse:
 
 
 def sql_console(request: Request) -> HTMLResponse:
+    svc = _get_svc(request)
     # 兼容旧模板参数：q / sql
     sql = (request.query_params.get("sql") or request.query_params.get("q") or "").strip()
     limit = _to_int(request.query_params.get("limit"), 200)
@@ -811,21 +1072,20 @@ def sql_console(request: Request) -> HTMLResponse:
 
     return templates.TemplateResponse(
         "sql.html",
-        {
-            "request": request,
-            "sessions": sessions,
-            "active_rowid": None,
-            "status": svc.status(),
-            "status_dict": asdict(svc.status()),
-            "sql": sql,
-            "limit": limit,
-            "rows": rows,
-            "error": error,
-        },
+        _template_ctx(
+            request,
+            sessions=sessions,
+            active_rowid=None,
+            sql=sql,
+            limit=limit,
+            rows=rows,
+            error=error,
+        ),
     )
 
 
 def raw_session(request: Request) -> JSONResponse:
+    svc = _get_svc(request)
     recent_row_id = request.path_params.get("recent_row_id")
     recent_row_id_i = int(recent_row_id) if isinstance(recent_row_id, int) else _to_int(str(recent_row_id), 0)
     if recent_row_id_i <= 0:
@@ -835,6 +1095,7 @@ def raw_session(request: Request) -> JSONResponse:
 
 
 def raw_message(request: Request) -> JSONResponse:
+    svc = _get_svc(request)
     recent_row_id = str(request.path_params.get("recent_row_id") or "")
     msg_row_id = request.path_params.get("msg_row_id")
     msg_row_id_i = int(msg_row_id) if isinstance(msg_row_id, int) else _to_int(str(msg_row_id), 0)
@@ -854,6 +1115,7 @@ def api_status(request: Request) -> JSONResponse:
     """
     给前端/脚本用的轻量状态：不强制 ensure_ready，避免每次都触发昂贵初始化。
     """
+    svc = _get_svc(request)
     return JSONResponse(asdict(svc.status()))
 
 
@@ -870,6 +1132,9 @@ def media_proxy(request: Request):
     if not path:
         raise HTTPException(status_code=400, detail="缺少 path 参数")
 
+    download = _parse_bool(request.query_params.get("download"))
+    requested_name = _sanitize_download_name(request.query_params.get("name"))
+
     resolved = _validate_media_path(path)
     ext = resolved.suffix.lower()
 
@@ -881,8 +1146,20 @@ def media_proxy(request: Request):
         magic = _detect_media_type_by_magic(resolved)
         if magic:
             media_type = magic
+        elif download:
+            # 导出模式：允许未知类型（作为二进制下载），便于拿到原始 Cache_* 离线分析。
+            media_type = "application/octet-stream"
         else:
             raise HTTPException(status_code=400, detail=f"不支持的媒体类型（ext={ext or '(none)'}）")
+
+    filename: str | None = None
+    if download:
+        base = requested_name or _sanitize_download_name(resolved.name) or "media"
+        if not Path(base).suffix:
+            suf = (resolved.suffix or _EXT_BY_MIME.get(media_type or "")) or ""
+            if suf:
+                base = base + suf
+        filename = base
 
     try:
         st = resolved.stat()
@@ -900,7 +1177,10 @@ def media_proxy(request: Request):
                 'Accept-Ranges': 'bytes',
                 'Content-Length': str(end - start + 1),
                 'Cache-Control': 'public, max-age=3600',
+                'X-Content-Type-Options': 'nosniff',
             }
+            if download and filename:
+                headers['Content-Disposition'] = f'attachment; filename="{filename}"'
             return StreamingResponse(
                 _iter_file_range(resolved, start=start, end=end),
                 status_code=206,
@@ -909,10 +1189,23 @@ def media_proxy(request: Request):
             )
 
     # 无 Range：直接 FileResponse（FastAPI/Starlette 通常也能处理 Range，但这里显式兜底）
+    headers = {
+        'Cache-Control': 'public, max-age=3600',
+        'Accept-Ranges': 'bytes',
+        'X-Content-Type-Options': 'nosniff',
+    }
+    if download and filename:
+        return FileResponse(
+            str(resolved),
+            media_type=media_type or 'application/octet-stream',
+            headers=headers,
+            filename=filename,
+            content_disposition_type='attachment',
+        )
     return FileResponse(
         str(resolved),
         media_type=media_type or 'application/octet-stream',
-        headers={'Cache-Control': 'public, max-age=3600', 'Accept-Ranges': 'bytes'},
+        headers=headers,
     )
 
 
@@ -928,10 +1221,13 @@ app.add_route("/api/session/{recent_row_id}/messages", api_session_messages, met
 app.add_route("/api/media/resolve", api_media_resolve, methods=["GET"])
 app.add_route("/session/{recent_row_id:int}", session_view, methods=["GET"])
 app.add_route("/diagnostics", diagnostics, methods=["GET"])
+app.add_route("/settings", settings_page, methods=["GET"])
 app.add_route("/tables", tables, methods=["GET"])
 app.add_route("/table/{table_name:str}", table_view, methods=["GET"])
 app.add_route("/sql", sql_console, methods=["GET"])
 app.add_route("/raw/session/{recent_row_id:int}", raw_session, methods=["GET"])
 app.add_route("/raw/message/{recent_row_id}/{msg_row_id:int}", raw_message, methods=["GET"])
 app.add_route("/api/status", api_status, methods=["GET"])
+app.add_route("/api/settings", api_settings_get, methods=["GET"])
+app.add_route("/api/settings", api_settings_update, methods=["POST"])
 app.add_route("/media", media_proxy, methods=["GET"])

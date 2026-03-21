@@ -5,6 +5,7 @@
 {% block topbar_actions %}
   <a class="btn" href="/tables">表</a>
   <a class="btn" href="/sql">SQL</a>
+  <a class="btn" href="/settings">设置</a>
   <span class="brand-pill">只读</span>
 {% endblock %}
 
@@ -29,8 +30,18 @@ media_index_scanned={{ status.media_index_scanned }}
 media_index_errors={{ status.media_index_errors }}
     </div>
     <div class="hint" style="margin-top:10px;">
-      Termux 示例：<code>su -c 'python -m uvicorn qqdecryptx_web.webapp:app --host 0.0.0.0 --port 8000'</code>
+      推荐启动：<code>./scripts/run.sh</code>（默认自动提权为 root）
+      <div style="margin-top:6px;">
+        或手动：<code>python -m qqdecryptx_web</code>（开发模式：<code>--reload</code>）
+      </div>
     </div>
+
+    {% if deps is defined and deps %}
+      <div class="card" style="margin-top:14px;">
+        <div class="card-title">依赖检测</div>
+        <pre class="mono-pre slim">{{ deps|tojson(indent=2) }}</pre>
+      </div>
+    {% endif %}
   </div>
 
   {% if error %}
@@ -40,4 +51,3 @@ media_index_errors={{ status.media_index_errors }}
     {% include "components/error_box.html" %}
   {% endif %}
 {% endblock %}
-
